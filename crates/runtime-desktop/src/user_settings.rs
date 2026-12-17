@@ -66,7 +66,20 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
 /// schedules Discord's settings save. A key that names no switch is refused.
 pub fn set_switch(key: &str, on: bool) -> Result<(), DiscordError> {
    let client = crate::clients::for_front().ok_or(DiscordError::NoSession)?;
-   set_switch_for(client, key, on)
+   set_switch_unless_suppressed(client, key, on)
+}
+
+fn set_switch_unless_suppressed(client: usize, key: &str, on: bool) -> Result<(), DiscordError> {
+   let held = SUPPRESSED.lock().unwrap_or_else(PoisonError::into_inner);
+   if key == GAME_ACTIVITY && on && held.contains_key(&client) {
+      return Err(DiscordError::SettingRefused {
+         setting: key.to_owned(),
+      });
+   }
+   let result = set_switch_for(client, key, on);
+   // Keep suppression acquisition and host writes serialized.
+   drop(held);
+   result
 }
 
 fn set_switch_for(client: usize, key: &str, on: bool) -> Result<(), DiscordError> {
@@ -117,9 +130,7 @@ impl Drop for Suppression {
          return;
       }
       held.remove(&self.client);
-      if self.restore
-         && let Err(err) = set_switch_for(self.client, GAME_ACTIVITY, true)
-      {
+      if let Err(err) = set_switch_for(self.client, GAME_ACTIVITY, self.restore) {
          log::error!("restore game activity: {err}");
       }
       // A new holder must not hide activity before the previous restore
@@ -177,19 +188,47 @@ mod tests {
    #[test]
    fn restores_only_the_last_holder_and_original_account() {
       SETTER.set(record as *const () as usize).unwrap();
+      WRITES.lock().unwrap().clear();
       let first = suppress_for(11, true).unwrap();
       let second = suppress_for(11, false).unwrap();
       let other = suppress_for(22, false).unwrap();
+      assert!(set_switch_unless_suppressed(11, GAME_ACTIVITY, true).is_err());
+      assert!(set_switch_unless_suppressed(11, "status.show_current_game", false).is_ok());
+      assert!(set_switch_unless_suppressed(22, "other", true).is_ok());
+      assert!(set_switch_unless_suppressed(44, GAME_ACTIVITY, true).is_ok());
       drop(first);
-      assert_eq!(*WRITES.lock().unwrap(), [(11, false), (22, false)]);
+      assert_eq!(*WRITES.lock().unwrap(), [
+         (11, false),
+         (22, false),
+         (11, false),
+         (22, true),
+         (44, true)
+      ]);
       drop(other);
-      assert_eq!(*WRITES.lock().unwrap(), [(11, false), (22, false)]);
+      assert_eq!(*WRITES.lock().unwrap(), [
+         (11, false),
+         (22, false),
+         (11, false),
+         (22, true),
+         (44, true),
+         (22, false)
+      ]);
       drop(second);
       assert_eq!(*WRITES.lock().unwrap(), [
          (11, false),
          (22, false),
+         (11, false),
+         (22, true),
+         (44, true),
+         (22, false),
          (11, true)
       ]);
+      let held = suppress_for(33, false).unwrap();
+      let nested = suppress_for(33, true).unwrap();
+      drop(held);
+      assert_eq!(WRITES.lock().unwrap().last(), Some(&(33, false)));
+      drop(nested);
+      assert_eq!(&WRITES.lock().unwrap()[7..], [(33, false), (33, false)]);
       assert!(SUPPRESSED.lock().unwrap().is_empty());
    }
 }
