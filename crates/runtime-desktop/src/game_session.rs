@@ -260,4 +260,48 @@ mod tests {
       drop(Session::handshake(client, 123, 11).unwrap());
       worker.join().unwrap();
    }
+
+   #[test]
+   fn rejects_unconfirmed_activity_and_clears_the_attempt() {
+      for answer in [
+         json!({"cmd":"SET_ACTIVITY","nonce":"wrong"}),
+         json!({"cmd":"SUBSCRIBE","nonce":"sunbird-activity"}),
+      ] {
+         let (client, mut server) = Stream::pair().unwrap();
+         let worker = thread::spawn(move || {
+            read_frame(&mut server);
+            packet(&mut server, 1, &json!({"evt":"READY","data":{"user":{"id":"11"}}})).unwrap();
+            read_frame(&mut server);
+            packet(&mut server, 1, &answer).unwrap();
+            assert!(read_frame(&mut server)["args"]["activity"].is_null());
+         });
+         assert_eq!(Session::handshake(client, 123, 11).err().as_deref(),
+            Some("Discord did not confirm the local activity"));
+         worker.join().unwrap();
+      }
+   }
+
+   #[test]
+   fn rejects_oversized_frames_before_reading_the_body() {
+      let (mut client, mut server) = Stream::pair().unwrap();
+      server.write_all(&1u32.to_le_bytes()).unwrap();
+      server.write_all(&u32::try_from(MAX_FRAME + 1).unwrap().to_le_bytes()).unwrap();
+      assert_eq!(response(&mut client).err().as_deref(),
+         Some("Discord IPC frame is too large"));
+   }
+
+   #[test]
+   fn answers_binary_pings_before_reading_the_response() {
+      let (mut client, mut server) = Stream::pair().unwrap();
+      let payload = [0, 255, 17];
+      packet_bytes(&mut server, 3, &payload).unwrap();
+      packet(&mut server, 1, &json!({"evt":"READY"})).unwrap();
+      assert_eq!(response(&mut client).unwrap()["evt"], "READY");
+      let mut pong = [0; 11];
+      server.read_exact(&mut pong).unwrap();
+      assert_eq!(&pong[..4], &4u32.to_le_bytes());
+      assert_eq!(&pong[4..8], &3u32.to_le_bytes());
+      assert_eq!(&pong[8..], &payload);
+   }
+
 }

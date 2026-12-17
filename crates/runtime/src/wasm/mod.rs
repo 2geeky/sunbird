@@ -1591,10 +1591,13 @@ mod platform_tests {
 
    #[test]
    fn source_link_survives_component_metadata() {
-      let bytes = component(r#"{"source":"https://github.com/2geeky/discord-quest-completer"}"#);
+      let bytes = component(r#"{"source":"https://example.com/plugin"}"#);
       assert_eq!(manifest(&bytes).unwrap().source.as_deref(),
-         Some("https://github.com/2geeky/discord-quest-completer"));
+         Some("https://example.com/plugin"));
       assert!(manifest(&component("{}")).unwrap().source.is_none());
+      assert_eq!(crate::Header::from("// @source https://example.com/plugin").source.as_deref(),
+         Some("https://example.com/plugin"));
+      assert!(crate::Header::from("// @version 1.0").source.is_none());
    }
 
    #[test]

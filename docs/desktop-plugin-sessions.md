@@ -1,13 +1,114 @@
-# Desktop plugin sessions and sound
+# Desktop plugin sessions, sound, and source links
 
-Desktop Wasm plugins can use these host APIs:
+These additions let desktop plugins hold local Discord RPC presence, suppress game activity for a resource's lifetime, request short sound cues, and expose their source URL. The host owns the native operations. Plugins choose when to acquire and release them.
 
-- `discord-write.start-game-session(application)` starts a local Rich Presence session over Discord RPC IPC. The host checks the IPC server process and the account in its `READY` response. Releasing the handle clears the activity. The session does not send quest requests.
-- `discord-write.suppress-game-activity(restore-shown)` hides game activity until the last handle is released. The plugin supplies the previous value from `UserSettings`. The host restores it in the original client, including after an account switch. Plugin shutdown or failure releases the handles. A whole-process crash can interrupt restoration.
-- `ui.play-sound(complete | queue-complete)` plays a quiet tone or three ascending tones without changing system volume. macOS uses `NSSound`, Windows uses `PlaySoundW`, and Linux requires `aplay`. Desktop JavaScript exposes the same operation as `phoenix.ui.playSound`.
+Quest enrollment, progress reporting, and reward claims remain plugin responsibilities. A local RPC session does not send quest requests or inject native detected-game records.
 
-The IPC server must belong to the process running the host. Missing sockets and rejected connections return errors. The host does not switch accounts or select an IPC socket without checking identity.
+## Interfaces and grants
 
-The IPC contract follows [Discord RPC over IPC](https://docs.discord.com/developers/topics/rpc#rpc-over-ipc). The native sound backends use [NSSound](https://developer.apple.com/documentation/appkit/nssound/init(data:)), [PlaySound](https://learn.microsoft.com/en-us/previous-versions/dd743680(v=vs.85)), and [aplay](https://manpages.debian.org/bookworm/alsa-utils/aplay.1.en.html).
+| Interface | Addition | Grant | Platforms |
+| --- | --- | --- | --- |
+| `sunbird:plugin/discord-write` | `start-game-session(application: snowflake)` | `discord_write` | Desktop. |
+| `sunbird:plugin/discord-write` | `suppress-game-activity(restore-shown: bool)` | `discord_write` | Desktop. |
+| `sunbird:plugin/ui` | `play-sound(cue: sound)` | Base UI interface. | Desktop. |
+| Plugin manifest | Optional `source` URL. | No additional grant. | Source action appears on the desktop plugin page. |
 
-Tests cover account rejection, session acknowledgement and closure, visibility restoration after the last handle, and WAV structure and amplitude. These tests do not establish compatibility with every operating system or Discord version.
+The WIT definitions live in [discord.wit](../wit/discord.wit) and [ui.wit](../wit/ui.wit). The SDK generates Rust bindings from them. Other platforms keep the platform trait's refusal behavior. They do not gain desktop IPC or sound backends from these additions.
+
+## Local game sessions
+
+The WIT contract is:
+
+```wit
+resource game-session;
+start-game-session: async func(application: snowflake) -> result<game-session, string>;
+```
+
+The runtime captures the confirmed account before starting native work. It checks the account again before connection work and before returning the resource to the plugin.
+
+The desktop backend checks candidate IPC sockets or named pipes. It requires the server process ID to match the process running the host. It then requires the account ID in Discord's `READY` response to match the captured account. A positive application ID is required.
+
+On success, the host sends `SET_ACTIVITY` with a start timestamp. It waits for the matching command acknowledgement. Only then does it return a session resource. The session worker services IPC pings while the resource is held.
+
+Dropping the resource stops the worker, attempts to clear activity on that connection, and closes it. Plugin unload or a Wasm trap releases resources through the host's resource table. Clearing is best effort if Discord has already closed the connection.
+
+Missing sockets, a foreign server process, an account mismatch, a protocol error, or a rejected activity returns an error string. The backend does not switch accounts or attach to another Discord process as a fallback.
+
+The backend bounds IPC frames to 64 KiB. Reads use bounded waits. Oversized frames and malformed responses fail instead of being accepted as an activity acknowledgement. Ping payloads are echoed as bytes, so they need not be JSON.
+
+This API manages Rich Presence over local IPC. It does not create an entry in Discord's native detected-game store. A plugin that reports quest progress must treat REST results separately from presence state.
+
+## Temporary activity suppression
+
+The WIT contract is:
+
+```wit
+resource activity-suppression;
+suppress-game-activity: func(restore-shown: bool) -> result<activity-suppression, string>;
+```
+
+Acquire this resource before creating presence that should stay hidden. The caller supplies the game-visibility value read before the first acquisition. The host does not read that cached value for the caller. A plugin that reads `UserSettings` through the gateway store also needs the `gateway` grant.
+
+The host resolves the confirmed account to its retained native client. It changes `status.show_current_game` through Discord's own settings setter. It does not construct a raw settings-proto PATCH.
+
+Suppression ownership is shared per native client:
+
+1. The first holder hides activity and records the supplied restoration value.
+2. Later holders share the suppression. Their values do not replace the first value.
+3. Releasing an intermediate holder leaves activity hidden.
+4. Releasing the last holder restores the saved value in the original client.
+
+Restoration targets that same client after an account switch. A manual setting change while suppression is held does not replace the saved value. A whole-process crash can interrupt cleanup. A missing or rejected settings setter returns an error on acquisition. A failed restoration is logged.
+
+Callers must supply the actual previous value. The host cannot detect a stale value supplied by a plugin. Do not promise crash-safe restoration or treat resource release as an undo of every manual change made while it was held.
+
+## Completion sounds
+
+The WIT contract is:
+
+```wit
+enum sound { complete, queue-complete }
+play-sound: func(cue: sound) -> result<_, ui-error>;
+```
+
+`complete` requests one short tone. `queue-complete` requests three ascending tones. Both use a generated 24 kHz mono PCM WAV with short amplitude ramps and pauses. The host does not download audio or change system volume or mute state.
+
+Desktop JavaScript exposes the same cues through `phoenix.ui.playSound("complete")` and `phoenix.ui.playSound("queue-complete")`. An unknown JavaScript cue throws. Native initialization failures are returned through the relevant UI or JavaScript error path.
+
+| System | Backend | Failure boundary |
+| --- | --- | --- |
+| macOS | `NSSound` initialized from copied WAV data. | Initialization and playback-start failures are returned. The sound remains retained until playback ends. |
+| Windows | `PlaySoundW` with the generated in-memory WAV. | Worker-start failures are returned. A later playback failure is logged. |
+| Linux | `aplay --quiet -` fed through stdin. | Process or worker-start failures are returned. Later input or process-exit failures are logged. `aplay` must be installed. |
+
+Playback is asynchronous. A successful call means the backend accepted the request. It does not prove that the user heard it. Plugins should provide a setting for optional cues and retain a useful visual completion state.
+
+## Plugin source URL
+
+Rust plugins can set the optional `source` field in `sunbird_sdk::plugin`. JavaScript plugins can use a `// @source` header. The value survives component metadata loading into the runtime header.
+
+The desktop plugin page shows a Source action for an HTTPS value. It opens the URL through the existing desktop URL handler. Other schemes produce no source action. Plugins without the field keep their existing controls.
+
+The action is separate from the page footer's lifecycle controls. Its label does not assume that every source repository is on GitHub. The URL is publisher metadata. It is not a signature, a provenance check, or a promise that the linked site is trusted.
+
+## Verification
+
+Focused tests cover:
+
+- Rejecting a different account before setting activity.
+- Requiring the matching activity acknowledgement and clearing a rejected attempt.
+- Clearing a confirmed session on resource release.
+- Rejecting oversized frames before reading their body.
+- Echoing binary ping payloads before reading the next response.
+- Keeping suppression active until the last holder releases it, with restoration in the original client.
+- WAV structure, lengths, amplitude bounds, and native macOS sound-data initialization.
+- Optional source metadata in Wasm components and JavaScript headers.
+
+These tests use local fixtures. They do not establish live compatibility with every Discord build or operating system. Live IPC ownership checks, native settings calls, visible source actions, and audible playback need client-level evidence. Report the client, OS, build, and any missing evidence in the contribution.
+
+## External references
+
+- [Discord RPC over IPC](https://docs.discord.com/developers/topics/rpc#rpc-over-ipc).
+- [NSSound data initialization](https://developer.apple.com/documentation/appkit/nssound/init(data:)).
+- [PlaySound](https://learn.microsoft.com/en-us/previous-versions/dd743680(v=vs.85)).
+- [aplay](https://manpages.debian.org/bookworm/alsa-utils/aplay.1.en.html).

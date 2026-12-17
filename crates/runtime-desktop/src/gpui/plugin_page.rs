@@ -165,7 +165,7 @@ fn page(name: &str) -> Option<PageModalSpec> {
 fn about(plugin: &phoenix_runtime::PluginInfo) -> String {
    let mut about = Vec::new();
    match (&plugin.header.version, &plugin.header.author) {
-      (Some(version), Some(author)) => about.push(format!("v{version} · {author}")),
+      (Some(version), Some(author)) => about.push(format!("v{version} by {author}")),
       (Some(version), None) => about.push(format!("v{version}")),
       (None, Some(author)) => about.push(format!("By {author}")),
       (None, None) => {},
@@ -198,13 +198,13 @@ fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
    let mut actions = Vec::new();
    if let Some(url) = plugin.header.source.as_ref().filter(|url| url.starts_with("https://")) {
       let url = url.clone();
-      let mut source = page_button("GitHub", false, move || {
+      let mut source = page_button("Source", false, move || {
          if let Err(error) = phoenix_ui_desktop::open_url(&url) {
             log::warn!("plugin source: {error}");
          }
       });
       source.icon = Some(phoenix_runtime::IconSpec::Svg(
-         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M12 .3a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.8-1.3-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-6A4.7 4.7 0 0 1 5.6 8.4c-.1-.3-.5-1.6.1-3.3 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0c2.3-1.5 3.3-1.2 3.3-1.2.6 1.7.2 3 .1 3.3a4.7 4.7 0 0 1 1.2 3.3c0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .3Z"/></svg>"#.to_owned(),
+         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M14 3h7v7m0-7L10 14m0-10H4v16h16v-6"/></svg>"#.to_owned(),
       ));
       actions.push(source);
    }

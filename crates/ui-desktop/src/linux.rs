@@ -323,9 +323,15 @@ impl DesktopHost for Host {
       let input = child.stdin.take();
       let worker = thread::Builder::new().name("sunbird-sound".to_owned()).spawn(move || {
          if let Some(mut input) = input {
-            let _ = input.write_all(&wave);
+            if let Err(error) = input.write_all(&wave) {
+               log::warn!("sound cue: aplay input failed: {error}");
+            }
          }
-         let _ = child.wait();
+         match child.wait() {
+            Ok(status) if status.success() => {},
+            Ok(status) => log::warn!("sound cue: aplay exited with {status}"),
+            Err(error) => log::warn!("sound cue: aplay wait failed: {error}"),
+         }
       });
       worker.map(|_| ()).map_err(|err| Error::Platform { message: err.to_string() })
    }
