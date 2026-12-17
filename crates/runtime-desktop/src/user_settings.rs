@@ -6,7 +6,14 @@
 use std::{
    collections::HashMap,
    ffi::c_void,
-   sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
+   sync::{
+      Arc,
+      LazyLock,
+      Mutex,
+      OnceLock,
+      PoisonError,
+      Weak,
+   },
 };
 
 use phoenix_runtime::discord::DiscordError;
@@ -96,27 +103,33 @@ fn set_switch_for(client: usize, key: &str, on: bool) -> Result<(), DiscordError
 }
 
 struct Suppression {
-   client: usize,
+   client:  usize,
    restore: bool,
 }
 
 impl Drop for Suppression {
    fn drop(&mut self) {
       let mut held = SUPPRESSED.lock().unwrap_or_else(PoisonError::into_inner);
-      let Some(held) = held.as_mut() else { return };
-      if !held.get(&self.client).is_some_and(|(value, _)| std::ptr::eq(value.as_ptr(), self)) {
+      if !held
+         .get(&self.client)
+         .is_some_and(|(value, _)| std::ptr::eq(value.as_ptr(), self))
+      {
          return;
       }
       held.remove(&self.client);
-      if self.restore {
-         if let Err(err) = set_switch_for(self.client, GAME_ACTIVITY, true) {
-            log::error!("restore game activity: {err}");
-         }
+      if self.restore
+         && let Err(err) = set_switch_for(self.client, GAME_ACTIVITY, true)
+      {
+         log::error!("restore game activity: {err}");
       }
+      // A new holder must not hide activity before the previous restore
+      // finishes.
+      drop(held);
    }
 }
 
-static SUPPRESSED: Mutex<Option<HashMap<usize, (Weak<Suppression>, bool)>>> = Mutex::new(None);
+type Suppressions = HashMap<usize, (Weak<Suppression>, bool)>;
+static SUPPRESSED: LazyLock<Mutex<Suppressions>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn suppress(restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
    let user = phoenix_runtime::account::current_user().ok_or(DiscordError::NoSession)?;
@@ -126,7 +139,6 @@ pub fn suppress(restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
 
 fn suppress_for(client: usize, restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
    let mut held = SUPPRESSED.lock().unwrap_or_else(PoisonError::into_inner);
-   let held = held.get_or_insert_with(HashMap::new);
    if let Some(value) = held.get(&client).and_then(|(value, _)| value.upgrade()) {
       return Ok(Box::new(value));
    }
@@ -134,6 +146,7 @@ fn suppress_for(client: usize, restore: bool) -> Result<Box<dyn Send + Sync>, Di
    set_switch_for(client, GAME_ACTIVITY, false)?;
    let value = Arc::new(Suppression { client, restore });
    held.insert(client, (Arc::downgrade(&value), restore));
+   drop(held);
    Ok(Box::new(value))
 }
 
@@ -144,11 +157,18 @@ mod tests {
    static WRITES: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
 
    unsafe extern "C" fn record(
-      out: *mut u8, client: *const c_void, _key: *const u8, _len: usize, value: *const BoolValue,
+      out: *mut u8,
+      client: *const c_void,
+      _key: *const u8,
+      _len: usize,
+      value: *const BoolValue,
    ) -> *mut u8 {
       // SAFETY: set_switch_for supplies live, aligned arguments for this ABI.
       unsafe {
-         WRITES.lock().unwrap().push((*client.cast::<usize>(), (*value).value != 0));
+         WRITES
+            .lock()
+            .unwrap()
+            .push((*client.cast::<usize>(), (*value).value != 0));
          out.cast::<u32>().write_unaligned(u32::MAX);
       }
       out
@@ -165,7 +185,11 @@ mod tests {
       drop(other);
       assert_eq!(*WRITES.lock().unwrap(), [(11, false), (22, false)]);
       drop(second);
-      assert_eq!(*WRITES.lock().unwrap(), [(11, false), (22, false), (11, true)]);
-      assert!(SUPPRESSED.lock().unwrap().as_ref().unwrap().is_empty());
+      assert_eq!(*WRITES.lock().unwrap(), [
+         (11, false),
+         (22, false),
+         (11, true)
+      ]);
+      assert!(SUPPRESSED.lock().unwrap().is_empty());
    }
 }
