@@ -19,6 +19,12 @@ Sunbird runs on Android, iOS, Windows, Linux, and macOS. No root or Xposed is ne
 
 Phoenix is in early access, so today's installers also deal with its access gate and fast-changing builds. That is pre-release plumbing around the mod, not the point of Sunbird. Early access bugs and missing Phoenix features are not Sunbird bugs, and they are not worth reporting to Discord.
 
+## Build this fork
+
+This fork adds desktop plugin APIs for scoped RPC sessions, temporary activity suppression, sound cues, and source links. These extensions support [Phoenix Quest Completer](https://github.com/2geeky/phoenix-quest-completer). Official Sunbird downloads can differ from this fork.
+
+Read [Build this Sunbird fork](docs/BUILDING-FORK.md) for prerequisites, platform commands, output files, tests, and the separate plugin build. The general instructions below describe upstream Sunbird.
+
 ## Install
 
 Open [sunbird.tools](https://sunbird.tools/) and pick your platform. The install method differs because Phoenix is packaged differently on each one:
