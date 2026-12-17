@@ -106,6 +106,38 @@ const fn platform(message: String) -> Error {
 pub struct Host;
 
 impl DesktopHost for Host {
+   fn play_sound(wave: Vec<u8>) -> Result<(), Error> {
+      // SAFETY: NSData copies the WAV. NSSound retains that data and stays
+      // owned until the playback thread releases it.
+      unsafe {
+         if !send_responds(class(c"NSSound"), sel(c"instancesRespondToSelector:"), sel(c"initWithData:")) {
+            return Err(Error::Unsupported);
+         }
+         let pool = send(class(c"NSAutoreleasePool"), sel(c"new"));
+         let data = send_bytes(class(c"NSData"), sel(c"dataWithBytes:length:"), wave.as_ptr().cast(), wave.len());
+         let sound = send_id(send(class(c"NSSound"), sel(c"alloc")), sel(c"initWithData:"), data);
+         let played = !sound.is_null() && send_get_bool(sound, sel(c"play"));
+         send_unit(pool, sel(c"drain"));
+         if !played {
+            send_unit(sound, sel(c"release"));
+            return Err(Error::Platform { message: "NSSound refused the cue".to_owned() });
+         }
+         let sound = sound as usize;
+         if let Err(err) = thread::Builder::new().name("sunbird-sound".to_owned()).spawn(move || {
+            let sound = sound as Id;
+            while send_get_bool(sound, sel(c"isPlaying")) {
+               thread::sleep(std::time::Duration::from_millis(20));
+            }
+            send_unit(sound, sel(c"release"));
+         }) {
+            send_unit(sound as Id, sel(c"stop"));
+            send_unit(sound as Id, sel(c"release"));
+            return Err(Error::Platform { message: err.to_string() });
+         }
+      }
+      Ok(())
+   }
+
    fn pointer() -> Option<Pointer> {
       input::pointer()
    }
@@ -404,6 +436,30 @@ fn sel(name: &CStr) -> Sel {
    unsafe { sel_registerName(name.as_ptr()) }
 }
 
+#[cfg(test)]
+mod sound_tests {
+   use super::*;
+
+   #[link(name = "AppKit", kind = "framework")]
+   unsafe extern "C" {}
+
+   #[test]
+   fn nssound_accepts_generated_audio_data() {
+      let wave = crate::sound::wave(false);
+      // SAFETY: AppKit is linked in this test. The selectors have the
+      // documented NSData and NSSound signatures and receive live buffers.
+      unsafe {
+         let pool = send(class(c"NSAutoreleasePool"), sel(c"new"));
+         assert!(!class(c"NSSound").is_null());
+         let data = send_bytes(class(c"NSData"), sel(c"dataWithBytes:length:"), wave.as_ptr().cast(), wave.len());
+         let sound = send_id(send(class(c"NSSound"), sel(c"alloc")), sel(c"initWithData:"), data);
+         assert!(!sound.is_null());
+         send_unit(sound, sel(c"release"));
+         send_unit(pool, sel(c"drain"));
+      }
+   }
+}
+
 /// `objc_msgSend` cast to one method's exact signature, which arm64 needs
 /// since it passes variadic arguments differently.
 macro_rules! msg_send {
@@ -424,7 +480,9 @@ macro_rules! msg_send {
 }
 
 msg_send!(send() -> Id);
+msg_send!(send_unit() -> ());
 msg_send!(send_id(arg: Id) -> Id);
+msg_send!(send_bytes(bytes: *const c_void, length: usize) -> Id);
 msg_send!(send_id_unit(arg: Id) -> ());
 msg_send!(send_id2_bool(a: Id, b: Id) -> bool);
 msg_send!(send_bool(arg: bool) -> ());

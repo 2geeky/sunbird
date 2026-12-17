@@ -101,6 +101,8 @@ struct Manifest {
    #[serde(skip_serializing_if = "Option::is_none")]
    author:      Option<String>,
    #[serde(skip_serializing_if = "Option::is_none")]
+   source:      Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
    platform:    Option<Vec<String>>,
    #[serde(skip_serializing_if = "Option::is_none")]
    enabled:     Option<bool>,
@@ -150,6 +152,7 @@ impl Parse for Plugin {
             "description" => manifest.description = Some(input.parse::<LitStr>()?.value()),
             "version" => manifest.version = Some(input.parse::<LitStr>()?.value()),
             "author" => manifest.author = Some(input.parse::<LitStr>()?.value()),
+            "source" => manifest.source = Some(input.parse::<LitStr>()?.value()),
             "platform" => {
                let values = if input.peek(syn::token::Bracket) {
                   let content;

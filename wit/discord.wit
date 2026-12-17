@@ -117,6 +117,15 @@ interface discord-write {
    /// Changes whether Discord shares the games the account plays, through Discord's own user
    /// settings update. Desktop only.
    set-game-activity: async func(shown: bool) -> result<_, string>;
+   /// Hides activity until the last holder releases it, including on plugin unload.
+   /// `restore-shown` is the account's value read before acquiring the first holder.
+   /// Restoration targets that same client, even after an account switch.
+   suppress-game-activity: func(restore-shown: bool) -> result<activity-suppression, string>;
+   resource activity-suppression;
+   /// A Rich Presence session on this process and account's local IPC socket.
+   /// Dropping it clears its activity, including on plugin unload. No quest requests.
+   start-game-session: async func(application: snowflake) -> result<game-session, string>;
+   resource game-session;
    /// Turns the account's switch `key` on or off through Discord's own user settings update, as
    /// its own toggles do. `key` is the switch's dotted name in Discord's settings, like
    /// `status.show_current_game`, which the SDK's `AccountSwitch` names. Names stay strings so a

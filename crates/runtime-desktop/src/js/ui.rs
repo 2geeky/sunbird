@@ -3543,6 +3543,15 @@ pub fn desktop_patch_api<'js>(
 )]
 pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
    let ui = Object::new(ctx.clone())?;
+   ui.set("playSound", Function::new(ctx.clone(), |ctx: Ctx<'js>, cue: String| {
+      let queue = match cue.as_str() {
+         "complete" => false,
+         "queue-complete" => true,
+         _ => return Err(Exception::throw_message(&ctx, "unknown sound cue")),
+      };
+      phoenix_ui_desktop::play_sound(queue)
+         .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))
+   })?)?;
    let toast_owner = plugin.to_owned();
    ui.set(
       "toast",

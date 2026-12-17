@@ -147,6 +147,7 @@ struct Manifest {
    description: Option<String>,
    version:     Option<String>,
    author:      Option<String>,
+   source:      Option<String>,
    #[serde(default)]
    enabled:     Option<bool>,
    min_sunbird: Option<String>,
@@ -787,6 +788,7 @@ impl Host {
          description: manifest.description,
          version:     manifest.version,
          author:      manifest.author,
+         source:      manifest.source,
          default_off: manifest.enabled == Some(false),
          min_sunbird: manifest.min_sunbird,
          min_discord: manifest.min_discord,
@@ -1585,6 +1587,14 @@ mod platform_tests {
       assert!(plugin.session().is_none());
       assert!(host.toggled().0.iter().any(|enabled| enabled == name));
       host.unload(name);
+   }
+
+   #[test]
+   fn source_link_survives_component_metadata() {
+      let bytes = component(r#"{"source":"https://github.com/2geeky/discord-quest-completer"}"#);
+      assert_eq!(manifest(&bytes).unwrap().source.as_deref(),
+         Some("https://github.com/2geeky/discord-quest-completer"));
+      assert!(manifest(&component("{}")).unwrap().source.is_none());
    }
 
    #[test]

@@ -138,10 +138,15 @@ pub fn credentials_of(user: &str) -> Vec<Vec<u8>> {
 
 /// Whether a kept client is signed in as `user`.
 pub fn runs(user: u64) -> bool {
+   for_user(user).is_some()
+}
+
+/// A kept client whose credential is paired with exactly this account.
+pub fn for_user(user: u64) -> Option<usize> {
    let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
    kept
       .into_iter()
-      .any(|arc| !credentials_in(arc, user).is_empty())
+      .find(|&arc| !credentials_in(arc, user).is_empty())
 }
 
 /// The `Arc<String>` beside `user` in the client `arc`, which [`keep`] holds

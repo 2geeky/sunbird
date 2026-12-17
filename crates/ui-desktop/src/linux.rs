@@ -315,6 +315,21 @@ const fn platform(message: String) -> Error {
 pub struct Host;
 
 impl DesktopHost for Host {
+   fn play_sound(wave: Vec<u8>) -> Result<(), Error> {
+      let mut child = Command::new("aplay")
+         .args(["--quiet", "-"])
+         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+         .spawn().map_err(|err| Error::Platform { message: format!("aplay: {err}") })?;
+      let input = child.stdin.take();
+      let worker = thread::Builder::new().name("sunbird-sound".to_owned()).spawn(move || {
+         if let Some(mut input) = input {
+            let _ = input.write_all(&wave);
+         }
+         let _ = child.wait();
+      });
+      worker.map(|_| ()).map_err(|err| Error::Platform { message: err.to_string() })
+   }
+
    fn pointer() -> Option<Pointer> {
       crate::pointer_source()
    }
