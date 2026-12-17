@@ -117,7 +117,8 @@ interface discord-write {
    /// Changes whether Discord shares the games the account plays, through Discord's own user
    /// settings update. Desktop only.
    set-game-activity: async func(shown: bool) -> result<_, string>;
-   /// Hides activity until the last holder releases it, including on plugin unload.
+   /// Hides activity from host setting writes until the last holder releases it.
+   /// Direct Discord setting changes can override this. Plugin unload releases its holders.
    /// `restore-shown` is the account's value read before acquiring the first holder.
    /// Restoration targets that same client, even after an account switch.
    suppress-game-activity: func(restore-shown: bool) -> result<activity-suppression, string>;

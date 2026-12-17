@@ -36,6 +36,8 @@ Missing sockets, a foreign server process, an account mismatch, a protocol error
 
 The backend bounds IPC frames to 64 KiB. Reads use bounded waits. Oversized frames and malformed responses fail instead of being accepted as an activity acknowledgement. Ping payloads are echoed as bytes, so they need not be JSON.
 
+Held sessions share one host worker. It services each connection in bounded read steps and expires an incomplete frame after two seconds. Releasing a resource does not wait for missing frame bytes. Cleanup stays best effort after connection loss.
+
 This API manages Rich Presence over local IPC. It does not create an entry in Discord's native detected-game store. A plugin that reports quest progress must treat REST results separately from presence state.
 
 ## Temporary activity suppression
@@ -47,7 +49,7 @@ resource activity-suppression;
 suppress-game-activity: func(restore-shown: bool) -> result<activity-suppression, string>;
 ```
 
-Acquire this resource before creating presence that should stay hidden. The caller supplies the game-visibility value read before the first acquisition. The host does not read that cached value for the caller. A plugin that reads `UserSettings` through the gateway store also needs the `gateway` grant.
+Acquire this resource before creating presence that should stay hidden through host-mediated setting changes. The caller supplies the game-visibility value read before the first acquisition. The host does not read that cached value for the caller. A plugin that reads `UserSettings` through the gateway store also needs the `gateway` grant.
 
 The host resolves the confirmed account to its retained native client. It changes `status.show_current_game` through Discord's own settings setter. It does not construct a raw settings-proto PATCH.
 
@@ -55,10 +57,11 @@ Suppression ownership is shared per native client:
 
 1. The first holder hides activity and records the supplied restoration value.
 2. Later holders share the suppression. Their values do not replace the first value.
-3. Releasing an intermediate holder leaves activity hidden.
-4. Releasing the last holder restores the saved value in the original client.
+3. Host calls to `set-game-activity(true)` or `set-account-switch("status.show_current_game", true)` are refused while suppression is held for that client. Other settings and clients are unaffected.
+4. Releasing an intermediate holder keeps suppression active.
+5. Releasing the last holder restores the saved value, including `false`, in the original client.
 
-Restoration targets that same client after an account switch. A manual setting change while suppression is held does not replace the saved value. A whole-process crash can interrupt cleanup. A missing or rejected settings setter returns an error on acquisition. A failed restoration is logged.
+Restoration targets that same client after an account switch. A manual setting change made directly in Discord can make activity visible while suppression is held. The host cannot detect or prevent those changes. They do not replace the saved restoration value. A whole-process crash can interrupt cleanup. A missing or rejected settings setter returns an error on acquisition. A failed restoration is logged.
 
 Callers must supply the actual previous value. The host cannot detect a stale value supplied by a plugin. Do not promise crash-safe restoration or treat resource release as an undo of every manual change made while it was held.
 
@@ -73,15 +76,15 @@ play-sound: func(cue: sound) -> result<_, ui-error>;
 
 `complete` requests one short tone. `queue-complete` requests three ascending tones. Both use a generated 24 kHz mono PCM WAV with short amplitude ramps and pauses. The host does not download audio or change system volume or mute state.
 
-Desktop JavaScript exposes the same cues through `phoenix.ui.playSound("complete")` and `phoenix.ui.playSound("queue-complete")`. An unknown JavaScript cue throws. Native initialization failures are returned through the relevant UI or JavaScript error path.
+Desktop JavaScript exposes the same cues through `phoenix.ui.playSound("complete")` and `phoenix.ui.playSound("queue-complete")`. An unknown JavaScript cue throws. Requests share one playback worker with at most four pending cues and one active cue. A full queue or a worker-start failure returns an error through the relevant UI or JavaScript error path. Backend initialization and playback failures occur after acceptance and are logged. A later request can retry worker creation if it failed.
 
 | System | Backend | Failure boundary |
 | --- | --- | --- |
-| macOS | `NSSound` initialized from copied WAV data. | Initialization and playback-start failures are returned. The sound remains retained until playback ends. |
-| Windows | `PlaySoundW` with the generated in-memory WAV. | Worker-start failures are returned. A later playback failure is logged. |
-| Linux | `aplay --quiet -` fed through stdin. | Process or worker-start failures are returned. Later input or process-exit failures are logged. `aplay` must be installed. |
+| macOS | `NSSound` initialized from copied WAV data on the playback worker. | Backend failures are logged. The sound remains retained until playback ends. |
+| Windows | Synchronous `PlaySoundW` on the playback worker with the generated in-memory WAV. | Backend failures are logged. |
+| Linux | `aplay --quiet -` fed through stdin by the playback worker. | Backend failures are logged. The worker waits for the child even if writing fails. `aplay` must be installed. |
 
-Playback is asynchronous. A successful call means the backend accepted the request. It does not prove that the user heard it. Plugins should provide a setting for optional cues and retain a useful visual completion state.
+Playback is asynchronous. A successful call means the host queued the request. It does not prove that the user heard it. Plugins should provide a setting for optional cues and retain a useful visual completion state.
 
 ## Plugin source URL
 
