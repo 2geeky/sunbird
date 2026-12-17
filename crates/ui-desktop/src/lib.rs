@@ -238,7 +238,7 @@ trait DesktopHost {
 
    fn notify(_title: &str, _body: &str) {}
 
-   fn play_sound(_wave: Vec<u8>) -> Result<(), Error> {
+   fn play_sound(_queue: bool) -> Result<(), Error> {
       Err(Error::Unsupported)
    }
 
@@ -605,7 +605,7 @@ pub fn notify(title: &str, body: Option<&str>) {
 
 /// Plays one soft completion tone, or three ascending tones for a finished queue.
 pub fn play_sound(queue: bool) -> Result<(), Error> {
-   Os::play_sound(sound::wave(queue))
+   sound::play(queue)
 }
 
 #[cfg(test)]

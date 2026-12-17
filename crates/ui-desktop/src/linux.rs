@@ -315,7 +315,8 @@ const fn platform(message: String) -> Error {
 pub struct Host;
 
 impl DesktopHost for Host {
-   fn play_sound(wave: Vec<u8>) -> Result<(), Error> {
+   fn play_sound(queue: bool) -> Result<(), Error> {
+      let wave = crate::sound::wave(queue);
       let mut child = Command::new("aplay")
          .args(["--quiet", "-"])
          .stdin(Stdio::piped())
@@ -327,26 +328,19 @@ impl DesktopHost for Host {
                message: format!("aplay: {err}"),
             }
          })?;
-      let input = child.stdin.take();
-      let worker = thread::Builder::new()
-         .name("sunbird-sound".to_owned())
-         .spawn(move || {
-            if let Some(mut input) = input
-               && let Err(error) = input.write_all(&wave)
-            {
-               log::warn!("sound cue: aplay input failed: {error}");
-            }
-            match child.wait() {
-               Ok(status) if status.success() => {},
-               Ok(status) => log::warn!("sound cue: aplay exited with {status}"),
-               Err(error) => log::warn!("sound cue: aplay wait failed: {error}"),
-            }
-         });
-      worker.map(|_| ()).map_err(|err| {
-         Error::Platform {
-            message: err.to_string(),
-         }
-      })
+      let write_error = child.stdin.take().and_then(|mut input| input.write_all(&wave).err());
+      if write_error.is_some() {
+         let _ = child.kill();
+      }
+      let wait_result = child.wait();
+      if let Some(error) = write_error {
+         return Err(Error::Platform { message: format!("aplay input: {error}") });
+      }
+      match wait_result {
+         Ok(status) if status.success() => Ok(()),
+         Ok(status) => Err(Error::Platform { message: format!("aplay exited with {status}") }),
+         Err(error) => Err(Error::Platform { message: format!("aplay wait: {error}") }),
+      }
    }
 
    fn pointer() -> Option<Pointer> {

@@ -106,9 +106,9 @@ const fn platform(message: String) -> Error {
 pub struct Host;
 
 impl DesktopHost for Host {
-   fn play_sound(wave: Vec<u8>) -> Result<(), Error> {
-      // SAFETY: NSData copies the WAV. NSSound retains that data and stays
-      // owned until the playback thread releases it.
+   fn play_sound(queue: bool) -> Result<(), Error> {
+      let wave = crate::sound::wave(queue);
+      // SAFETY: NSData copies the WAV. NSSound retains that data until playback ends.
       unsafe {
          if !send_responds(class(c"NSSound"), sel(c"instancesRespondToSelector:"), sel(c"initWithData:")) {
             return Err(Error::Unsupported);
@@ -122,18 +122,10 @@ impl DesktopHost for Host {
             send_unit(sound, sel(c"release"));
             return Err(Error::Platform { message: "NSSound refused the cue".to_owned() });
          }
-         let sound = sound as usize;
-         if let Err(err) = thread::Builder::new().name("sunbird-sound".to_owned()).spawn(move || {
-            let sound = sound as Id;
-            while send_get_bool(sound, sel(c"isPlaying")) {
-               thread::sleep(std::time::Duration::from_millis(20));
-            }
-            send_unit(sound, sel(c"release"));
-         }) {
-            send_unit(sound as Id, sel(c"stop"));
-            send_unit(sound as Id, sel(c"release"));
-            return Err(Error::Platform { message: err.to_string() });
+         while send_get_bool(sound, sel(c"isPlaying")) {
+            thread::sleep(std::time::Duration::from_millis(20));
          }
+         send_unit(sound, sel(c"release"));
       }
       Ok(())
    }
