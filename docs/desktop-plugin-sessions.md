@@ -87,9 +87,9 @@ Playback is asynchronous. A successful call means the backend accepted the reque
 
 Rust plugins can set the optional `source` field in `sunbird_sdk::plugin`. JavaScript plugins can use a `// @source` header. The value survives component metadata loading into the runtime header.
 
-The desktop plugin page shows a Source action for an HTTPS value. It opens the URL through the existing desktop URL handler. Other schemes produce no source action. Plugins without the field keep their existing controls.
+The desktop plugin page shows the GitHub logo and label for URLs that start with `https://github.com/`. Other HTTPS links use the Source label and an external link icon. It opens the URL through the existing desktop URL handler. Other schemes produce no source action. Plugins without the field keep their existing controls.
 
-The action is separate from the page footer's lifecycle controls. Its label does not assume that every source repository is on GitHub. The URL is publisher metadata. It is not a signature, a provenance check, or a promise that the linked site is trusted.
+The action is separate from the page footer's lifecycle controls. The URL is publisher metadata. It is not a signature, a provenance check, or a promise that the linked site is trusted.
 
 ## Verification
 
