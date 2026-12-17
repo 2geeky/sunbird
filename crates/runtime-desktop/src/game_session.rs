@@ -288,14 +288,29 @@ impl Drop for Session {
    }
 }
 
-struct Held {
+struct Connection {
    session: Mutex<Option<Session>>,
 }
 
-static WORKER: Mutex<Option<SyncSender<Weak<Held>>>> = Mutex::new(None);
+struct Held {
+   connection: Arc<Connection>,
+}
 
-fn run(receiver: &Receiver<Weak<Held>>) {
-   let mut sessions = Vec::<Weak<Held>>::new();
+impl Drop for Held {
+   fn drop(&mut self) {
+      self
+         .connection
+         .session
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .take();
+   }
+}
+
+static WORKER: Mutex<Option<SyncSender<Weak<Connection>>>> = Mutex::new(None);
+
+fn run(receiver: &Receiver<Weak<Connection>>) {
+   let mut sessions = Vec::<Weak<Connection>>::new();
    loop {
       let next = if sessions.is_empty() {
          receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -328,9 +343,11 @@ fn run(receiver: &Receiver<Weak<Held>>) {
 fn keep(session: Session) -> Result<Box<dyn Send + Sync>, String> {
    #[cfg(unix)]
    session.stream.set_nonblocking(true).map_err(io_error)?;
-   let held = Arc::new(Held {
-      session: Mutex::new(Some(session)),
-   });
+   let held = Held {
+      connection: Arc::new(Connection {
+         session: Mutex::new(Some(session)),
+      }),
+   };
    let mut worker = WORKER.lock().unwrap_or_else(PoisonError::into_inner);
    let sender = if let Some(sender) = worker.as_ref() {
       sender
@@ -343,7 +360,7 @@ fn keep(session: Session) -> Result<Box<dyn Send + Sync>, String> {
       worker.insert(sender)
    };
    sender
-      .try_send(Arc::downgrade(&held))
+      .try_send(Arc::downgrade(&held.connection))
       .map_err(|_| "Discord IPC session worker is busy".to_owned())?;
    Ok(Box::new(held))
 }
@@ -546,6 +563,26 @@ mod tests {
          .unwrap(),
       );
       assert!(read_frame(&mut server)["args"]["activity"].is_null());
+   }
+
+   #[test]
+   fn release_clears_before_a_worker_reference_is_dropped() {
+      let (client, mut server) = Stream::pair().unwrap();
+      server
+         .set_read_timeout(Some(Duration::from_secs(1)))
+         .unwrap();
+      let shared = Arc::new(Connection {
+         session: Mutex::new(Some(Session {
+            stream: client,
+            pid:    123,
+            frame:  Frame::default(),
+         })),
+      });
+      let worker = Arc::clone(&shared);
+      let resource: Box<dyn Send + Sync> = Box::new(Held { connection: shared });
+      drop(resource);
+      assert!(read_frame(&mut server)["args"]["activity"].is_null());
+      drop(worker);
    }
 
    #[test]

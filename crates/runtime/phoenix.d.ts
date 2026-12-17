@@ -2132,7 +2132,8 @@ declare namespace Phoenix {
     /// A short message at the bottom of the screen, in a banner at the top on iOS, or in a banner
     /// in the bottom right corner on desktop.
     toast(text: string): void;
-    /** Queues a soft generated cue. Desktop only. Throws if full. Later backend errors are logged. */
+    /** Queues a soft generated cue without changing system volume. Desktop only.
+     * Throws if full. Later backend errors are logged. */
     playSound(cue: "complete" | "queue-complete"): void;
   }
 
