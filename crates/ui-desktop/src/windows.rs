@@ -1248,6 +1248,21 @@ fn reg_err(what: &str, code: i32) -> Error {
 pub struct Host;
 
 impl DesktopHost for Host {
+   fn play_sound(wave: Vec<u8>) -> Result<(), Error> {
+      #[link(name = "winmm")]
+      unsafe extern "system" {
+         fn PlaySoundW(sound: *const u16, module: *mut c_void, flags: u32) -> i32;
+      }
+      thread::Builder::new().name("sunbird-sound".to_owned()).spawn(move || {
+         // SAFETY: SND_MEMORY reads the complete WAV held by this worker;
+         // synchronous playback returns before its buffer is dropped.
+         let played = unsafe { PlaySoundW(wave.as_ptr().cast(), ptr::null_mut(), 0x0004 | 0x0002) };
+         if played == 0 {
+            log::warn!("sound cue: PlaySoundW failed");
+         }
+      }).map(|_| ()).map_err(|err| Error::Platform { message: err.to_string() })
+   }
+
    #[expect(
       clippy::cast_precision_loss,
       reason = "screen pixels stay far inside what f32 counts exactly"

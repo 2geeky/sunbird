@@ -141,6 +141,28 @@ use crate::{
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+pub struct ActivitySuppression {
+   _held: Box<dyn Send + Sync>,
+}
+
+pub struct GameSession {
+   _held: Box<dyn Send + Sync>,
+}
+
+impl discord_write::HostGameSession for Guest {
+   fn drop(&mut self, held: Resource<GameSession>) -> wasmtime::Result<()> {
+      self.table.delete(held)?;
+      Ok(())
+   }
+}
+
+impl discord_write::HostActivitySuppression for Guest {
+   fn drop(&mut self, held: Resource<ActivitySuppression>) -> wasmtime::Result<()> {
+      self.table.delete(held)?;
+      Ok(())
+   }
+}
+
 pub(crate) fn next_id() -> u64 {
    OWNED | NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -1344,6 +1366,12 @@ impl discord::HostInterceptor for Guest {
 }
 
 impl discord_write::Host for Guest {
+   fn suppress_game_activity(&mut self, restore_shown: bool) -> Result<Resource<ActivitySuppression>, String> {
+      let held = crate::platform().ok_or("runtime not started")?
+         .suppress_game_activity(restore_shown).map_err(|err| err.to_string())?;
+      self.table.push(ActivitySuppression { _held: held }).map_err(|err| err.to_string())
+   }
+
    fn intercept_requests(
       &mut self,
       tag: u32,
@@ -1447,6 +1475,16 @@ impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
 }
 
 impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
+   async fn start_game_session(accessor: &Accessor<T, Self>, application: u64) -> Result<Resource<GameSession>, String> {
+      let user = crate::account::current_user().ok_or("no confirmed account")?;
+      let held = off_thread(&owner(accessor), move || {
+         if crate::account::current_user() != Some(user) { return Err("account changed before local activity".to_owned()); }
+         crate::platform().ok_or("runtime not started")?.start_game_session(application, user)
+      }).await.ok_or("no thread")??;
+      if crate::account::current_user() != Some(user) { return Err("account changed during local activity".to_owned()); }
+      accessor.with(|mut access| access.get().table.push(GameSession { _held: held })).map_err(|err| err.to_string())
+   }
+
    async fn send(
       accessor: &Accessor<T, Self>,
       request: discord_write::Write,
@@ -3057,6 +3095,13 @@ impl ui::Host for Guest {
 
    fn toast(&mut self, text: String) {
       crate::toast(&text);
+   }
+
+   fn play_sound(&mut self, cue: ui::Sound) -> Result<(), ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .play_sound(matches!(cue, ui::Sound::QueueComplete))
+         .map_err(refusal)
    }
 
    fn notify(&mut self, title: String, body: Option<String>, sticky: bool) {

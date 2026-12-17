@@ -4,8 +4,9 @@
 //! settings-proto request.
 
 use std::{
+   collections::HashMap,
    ffi::c_void,
-   sync::OnceLock,
+   sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
 };
 
 use phoenix_runtime::discord::DiscordError;
@@ -57,10 +58,14 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
 /// own settings update, which validates the setting, updates local state and
 /// schedules Discord's settings save. A key that names no switch is refused.
 pub fn set_switch(key: &str, on: bool) -> Result<(), DiscordError> {
+   let client = crate::clients::for_front().ok_or(DiscordError::NoSession)?;
+   set_switch_for(client, key, on)
+}
+
+fn set_switch_for(client: usize, key: &str, on: bool) -> Result<(), DiscordError> {
    let setter = *SETTER.get().ok_or(DiscordError::NotInBuild {
       what: "Discord's user settings setter",
    })?;
-   let client = crate::clients::for_front().ok_or(DiscordError::NoSession)?;
    let handle = client;
    let value = BoolValue {
       tag:   BOOL_TAG,
@@ -87,5 +92,80 @@ pub fn set_switch(key: &str, on: bool) -> Result<(), DiscordError> {
       Err(DiscordError::SettingRefused {
          setting: key.to_owned(),
       })
+   }
+}
+
+struct Suppression {
+   client: usize,
+   restore: bool,
+}
+
+impl Drop for Suppression {
+   fn drop(&mut self) {
+      let mut held = SUPPRESSED.lock().unwrap_or_else(PoisonError::into_inner);
+      let Some(held) = held.as_mut() else { return };
+      if !held.get(&self.client).is_some_and(|(value, _)| std::ptr::eq(value.as_ptr(), self)) {
+         return;
+      }
+      held.remove(&self.client);
+      if self.restore {
+         if let Err(err) = set_switch_for(self.client, GAME_ACTIVITY, true) {
+            log::error!("restore game activity: {err}");
+         }
+      }
+   }
+}
+
+static SUPPRESSED: Mutex<Option<HashMap<usize, (Weak<Suppression>, bool)>>> = Mutex::new(None);
+
+pub fn suppress(restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
+   let user = phoenix_runtime::account::current_user().ok_or(DiscordError::NoSession)?;
+   let client = crate::clients::for_user(user).ok_or(DiscordError::NoSession)?;
+   suppress_for(client, restore)
+}
+
+fn suppress_for(client: usize, restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
+   let mut held = SUPPRESSED.lock().unwrap_or_else(PoisonError::into_inner);
+   let held = held.get_or_insert_with(HashMap::new);
+   if let Some(value) = held.get(&client).and_then(|(value, _)| value.upgrade()) {
+      return Ok(Box::new(value));
+   }
+   let restore = held.get(&client).map_or(restore, |(_, restore)| *restore);
+   set_switch_for(client, GAME_ACTIVITY, false)?;
+   let value = Arc::new(Suppression { client, restore });
+   held.insert(client, (Arc::downgrade(&value), restore));
+   Ok(Box::new(value))
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   static WRITES: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+
+   unsafe extern "C" fn record(
+      out: *mut u8, client: *const c_void, _key: *const u8, _len: usize, value: *const BoolValue,
+   ) -> *mut u8 {
+      // SAFETY: set_switch_for supplies live, aligned arguments for this ABI.
+      unsafe {
+         WRITES.lock().unwrap().push((*client.cast::<usize>(), (*value).value != 0));
+         out.cast::<u32>().write_unaligned(u32::MAX);
+      }
+      out
+   }
+
+   #[test]
+   fn restores_only_the_last_holder_and_original_account() {
+      SETTER.set(record as *const () as usize).unwrap();
+      let first = suppress_for(11, true).unwrap();
+      let second = suppress_for(11, false).unwrap();
+      let other = suppress_for(22, false).unwrap();
+      drop(first);
+      assert_eq!(*WRITES.lock().unwrap(), [(11, false), (22, false)]);
+      drop(other);
+      assert_eq!(*WRITES.lock().unwrap(), [(11, false), (22, false)]);
+      drop(second);
+      assert_eq!(*WRITES.lock().unwrap(), [(11, false), (22, false), (11, true)]);
+      assert!(SUPPRESSED.lock().unwrap().as_ref().unwrap().is_empty());
    }
 }

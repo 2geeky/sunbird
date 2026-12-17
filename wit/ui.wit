@@ -567,6 +567,10 @@ interface ui {
    /// them. `none` on phones and macOS.
    keys-held: func() -> option<held-keys>;
    toast: func(text: string);
+
+   enum sound { complete, queue-complete }
+   /// A soft generated cue, without changing system volume. Desktop only.
+   play-sound: func(cue: sound) -> result<_, ui-error>;
    /// A banner inside Discord naming the plugin, or a system notification where Discord shows
    /// none. It closes after a few seconds unless `sticky`.
    notify: func(title: string, body: option<string>, sticky: bool);

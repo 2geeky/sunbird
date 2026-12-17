@@ -1050,6 +1050,14 @@ pub trait Platform: Sync {
       Err(DiscordError::NotOnThisPlatform)
    }
 
+   fn suppress_game_activity(&self, _restore_shown: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
+   fn start_game_session(&self, _application: u64, _user: u64) -> Result<Box<dyn Send + Sync>, String> {
+      Err("local game sessions are unavailable on this platform".to_owned())
+   }
+
    /// Turns the account's switch `key`, a dotted settings key like
    /// `status.show_current_game`, on or off through Discord's own user
    /// settings update. Desktop only.
@@ -1135,6 +1143,11 @@ pub trait Platform: Sync {
    fn logged(&self, _target: &str) {}
 
    fn toast(&self, message: &str);
+
+   /// Plays one completion tone, or three ascending tones for a finished queue.
+   fn play_sound(&self, _queue: bool) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
 
    fn notify(&self, notice: Notice<'_>);
 

@@ -103,6 +103,7 @@ mod shortcuts;
 mod sidebar;
 mod slider;
 mod sound_volume;
+mod game_session;
 mod spotify;
 mod staff;
 mod sticker;
@@ -923,6 +924,14 @@ impl Platform for Desktop {
       user_settings::set_switch(user_settings::GAME_ACTIVITY, shown)
    }
 
+   fn suppress_game_activity(&self, restore_shown: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
+      user_settings::suppress(restore_shown)
+   }
+
+   fn start_game_session(&self, application: u64, user: u64) -> Result<Box<dyn Send + Sync>, String> {
+      game_session::start(application, user)
+   }
+
    fn set_account_switch(&self, key: &str, on: bool) -> Result<(), DiscordError> {
       user_settings::set_switch(key, on)
    }
@@ -1710,6 +1719,13 @@ impl Platform for Desktop {
          },
          Notice::PluginsUpdated(_) => {},
       }
+   }
+
+   fn play_sound(&self, queue: bool) -> Result<(), UiRefusal> {
+      phoenix_ui_desktop::play_sound(queue).map_err(|err| {
+         log::warn!("sound cue: {err}");
+         UiRefusal::Failed
+      })
    }
 
    fn loader_updates(&self) -> phoenix_runtime::update::LoaderUpdates {

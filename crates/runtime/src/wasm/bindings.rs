@@ -17,6 +17,8 @@ wasmtime::component::bindgen!({
       "sunbird:plugin/appearance.look": crate::wasm::appearance::Look,
       "sunbird:plugin/commands.command": crate::wasm::commands::Command,
       "sunbird:plugin/discord.interceptor": crate::wasm::imports::Interceptor,
+      "sunbird:plugin/discord-write.activity-suppression": crate::wasm::imports::ActivitySuppression,
+      "sunbird:plugin/discord-write.game-session": crate::wasm::imports::GameSession,
       "sunbird:plugin/entities.attachment": crate::wasm::entities::Entity,
       "sunbird:plugin/entities.body": crate::wasm::entities::Body,
       "sunbird:plugin/entities.channel": crate::wasm::entities::Entity,
