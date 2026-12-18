@@ -69,8 +69,11 @@ mod tests {
             wave.len() - 44
          );
          let samples = wave[44..]
-            .chunks_exact(2)
-            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(i16::from_le_bytes)
             .collect::<Vec<_>>();
          assert_eq!(samples[0], 0);
          assert_eq!(samples.last(), Some(&0));

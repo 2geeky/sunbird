@@ -30,13 +30,13 @@ The desktop backend checks candidate IPC sockets or named pipes. It requires the
 
 On success, the host sends `SET_ACTIVITY` with a start timestamp. It waits for the matching command acknowledgement. Only then does it return a session resource. The session worker services IPC pings while the resource is held.
 
-Dropping the resource stops the worker, attempts to clear activity on that connection, and closes it. Plugin unload or a Wasm trap releases resources through the host's resource table. Clearing is best effort if Discord has already closed the connection.
+Dropping the resource attempts to clear activity on that connection and closes it. Plugin unload or a Wasm trap releases resources through the host's resource table. Clearing is best effort if Discord has already closed the connection.
 
 Missing sockets, a foreign server process, an account mismatch, a protocol error, or a rejected activity returns an error string. The backend does not switch accounts or attach to another Discord process as a fallback.
 
 The backend bounds IPC frames to 64 KiB. Reads use bounded waits. Oversized frames and malformed responses fail instead of being accepted as an activity acknowledgement. Ping payloads are echoed as bytes, so they need not be JSON.
 
-Held sessions share one host worker. It services each connection in bounded read steps and expires an incomplete frame after two seconds. Releasing a resource does not wait for missing frame bytes. Cleanup stays best effort after connection loss.
+The host permits up to 16 simultaneous IPC sessions across all plugins, including pending connections. It rejects excess requests before opening a socket. Failed attempts, disconnects and resource release free capacity. Held sessions share one host worker. It services each connection in bounded read steps and expires an incomplete frame after two seconds. Releasing a resource does not wait for missing frame bytes. Cleanup stays best effort after connection loss.
 
 This API manages Rich Presence over local IPC. It does not create an entry in Discord's native detected-game store. A plugin that reports quest progress must treat REST results separately from presence state.
 
@@ -59,7 +59,8 @@ Suppression ownership is shared per native client:
 2. Later holders share the suppression. Their values do not replace the first value.
 3. Host calls to `set-game-activity(true)` or `set-account-switch("status.show_current_game", true)` are refused while suppression is held for that client. Other settings and clients are unaffected.
 4. Releasing an intermediate holder keeps suppression active.
-5. Releasing the last holder restores the saved value, including `false`, in the original client.
+5. A successful host call to disable game activity for that client changes the saved value to `false`.
+6. Releasing the last holder restores the saved value, including `false`, in the original client.
 
 Restoration targets that same client after an account switch. A manual setting change made directly in Discord can make activity visible while suppression is held. The host cannot detect or prevent those changes. They do not replace the saved restoration value. A whole-process crash can interrupt cleanup. A missing or rejected settings setter returns an error on acquisition. A failed restoration is logged.
 
@@ -80,7 +81,7 @@ Desktop JavaScript exposes the same cues through `phoenix.ui.playSound("complete
 
 | System | Backend | Failure boundary |
 | --- | --- | --- |
-| macOS | `NSSound` initialized from copied WAV data on the playback worker. | Backend failures are logged. The sound remains retained until playback ends. |
+| macOS | `NSSound` plays copied WAV data on the main thread. | The worker checks the delegate result. It logs failed playback or a missing callback after three seconds. |
 | Windows | Synchronous `PlaySoundW` on the playback worker with the generated in-memory WAV. | Backend failures are logged. |
 | Linux | `aplay --quiet -` fed through stdin by the playback worker. | Backend failures are logged. The worker waits for the child even if writing fails. `aplay` must be installed. |
 

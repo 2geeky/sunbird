@@ -12,6 +12,10 @@ use std::{
       Mutex,
       PoisonError,
       Weak,
+      atomic::{
+         AtomicUsize,
+         Ordering,
+      },
       mpsc::{
          self,
          Receiver,
@@ -93,10 +97,35 @@ impl Write for Stream {
 const MAX_FRAME: usize = 65_536;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 
+const SESSION_LIMIT: usize = 16;
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Reserve before opening IPC. The session owns the slot until its stream
+/// closes.
+struct Slot(&'static AtomicUsize);
+
+impl Slot {
+   fn acquire(count: &'static AtomicUsize) -> Result<Self, String> {
+      count
+         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < SESSION_LIMIT).then_some(n + 1)
+         })
+         .map(|_| Self(count))
+         .map_err(|_| "Discord IPC session limit reached".to_owned())
+   }
+}
+
+impl Drop for Slot {
+   fn drop(&mut self) {
+      self.0.fetch_sub(1, Ordering::Relaxed);
+   }
+}
+
 pub struct Session {
    stream: Stream,
    pid:    u32,
    frame:  Frame,
+   _slot:  Slot,
 }
 
 #[derive(Deserialize)]
@@ -232,7 +261,7 @@ fn activity(pid: u32, value: &Value) -> Value {
 }
 
 impl Session {
-   fn handshake(mut stream: Stream, app: u64, user: u64) -> Result<Self, String> {
+   fn handshake(mut stream: Stream, app: u64, user: u64, slot: Slot) -> Result<Self, String> {
       #[cfg(unix)]
       stream.set_nonblocking(true).map_err(io_error)?;
       packet(&mut stream, 0, &json!({"v":1,"client_id":app.to_string()}))?;
@@ -259,6 +288,7 @@ impl Session {
          stream,
          pid,
          frame: Frame::default(),
+         _slot: slot,
       };
       let answer = response(&mut session.stream)?;
       if answer.cmd.as_deref() != Some("SET_ACTIVITY")
@@ -352,7 +382,7 @@ fn keep(session: Session) -> Result<Box<dyn Send + Sync>, String> {
    let sender = if let Some(sender) = worker.as_ref() {
       sender
    } else {
-      let (sender, receiver) = mpsc::sync_channel(16);
+      let (sender, receiver) = mpsc::sync_channel(SESSION_LIMIT);
       thread::Builder::new()
          .name("sunbird-game-sessions".to_owned())
          .spawn(move || run(&receiver))
@@ -389,8 +419,9 @@ pub fn start(app: u64, user: u64) -> Result<Box<dyn Send + Sync>, String> {
       let path = directory.join(format!("discord-ipc-{slot}"));
       #[cfg(windows)]
       let path = std::path::PathBuf::from(format!(r"\\?\pipe\discord-ipc-{slot}"));
+      let permit = Slot::acquire(&LIVE)?;
       if let Ok(stream) = connect(&path) {
-         match Session::handshake(stream, app, user) {
+         match Session::handshake(stream, app, user, permit) {
             Ok(session) => return keep(session),
             Err(err) => last = err,
          }
@@ -489,6 +520,33 @@ mod tests {
    use super::*;
 
    #[test]
+   fn session_limit_counts_live_streams_and_returns_capacity_on_drop() {
+      static COUNT: AtomicUsize = AtomicUsize::new(0);
+      let mut sessions = Vec::new();
+      let mut peers = Vec::new();
+      for pid in 0..SESSION_LIMIT {
+         let (stream, peer) = Stream::pair().unwrap();
+         peers.push(peer);
+         sessions.push(Session {
+            stream,
+            pid: u32::try_from(pid).unwrap(),
+            frame: Frame::default(),
+            _slot: Slot::acquire(&COUNT).unwrap(),
+         });
+      }
+      assert!(Slot::acquire(&COUNT).is_err());
+      sessions.pop();
+      let replacement = Slot::acquire(&COUNT).unwrap();
+      assert!(Slot::acquire(&COUNT).is_err());
+      drop(replacement);
+      drop(sessions);
+      for peer in &mut peers {
+         assert!(read_frame(peer)["args"]["activity"].is_null());
+      }
+      assert_eq!(COUNT.load(Ordering::Relaxed), 0);
+   }
+
+   #[test]
    fn rejects_successful_reads_after_the_deadline() {
       let mut input = &b"frame"[..];
       assert_eq!(
@@ -557,6 +615,7 @@ mod tests {
       drop(
          keep(Session {
             stream: client,
+            _slot: Slot::acquire(&LIVE).unwrap(),
             pid: 123,
             frame,
          })
@@ -574,6 +633,7 @@ mod tests {
       let shared = Arc::new(Connection {
          session: Mutex::new(Some(Session {
             stream: client,
+            _slot:  Slot::acquire(&LIVE).unwrap(),
             pid:    123,
             frame:  Frame::default(),
          })),
@@ -597,6 +657,7 @@ mod tests {
          held.push(
             keep(Session {
                stream: client,
+               _slot: Slot::acquire(&LIVE).unwrap(),
                pid,
                frame: Frame::default(),
             })
@@ -639,7 +700,7 @@ mod tests {
          let mut byte = [0];
          assert_eq!(server.read(&mut byte).unwrap(), 0);
       });
-      assert!(Session::handshake(client, 123, 11).is_err());
+      assert!(Session::handshake(client, 123, 11, Slot::acquire(&LIVE).unwrap()).is_err());
       worker.join().unwrap();
    }
 
@@ -672,7 +733,7 @@ mod tests {
          assert_eq!(clear["args"]["pid"], set["args"]["pid"]);
          assert!(clear["args"]["activity"].is_null());
       });
-      drop(Session::handshake(client, 123, 11).unwrap());
+      drop(Session::handshake(client, 123, 11, Slot::acquire(&LIVE).unwrap()).unwrap());
       worker.join().unwrap();
    }
 
@@ -696,7 +757,9 @@ mod tests {
             assert!(read_frame(&mut server)["args"]["activity"].is_null());
          });
          assert_eq!(
-            Session::handshake(client, 123, 11).err().as_deref(),
+            Session::handshake(client, 123, 11, Slot::acquire(&LIVE).unwrap())
+               .err()
+               .as_deref(),
             Some("Discord did not confirm the local activity")
          );
          worker.join().unwrap();
