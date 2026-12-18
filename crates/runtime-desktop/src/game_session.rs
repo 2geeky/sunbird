@@ -261,7 +261,13 @@ fn activity(pid: u32, value: &Value) -> Value {
 }
 
 impl Session {
-   fn handshake(mut stream: Stream, app: u64, user: u64, slot: Slot) -> Result<Self, String> {
+   fn handshake<G>(
+      mut stream: Stream,
+      app: u64,
+      user: u64,
+      slot: Slot,
+      acquire: &dyn Fn() -> Result<G, String>,
+   ) -> Result<Self, String> {
       #[cfg(unix)]
       stream.set_nonblocking(true).map_err(io_error)?;
       packet(&mut stream, 0, &json!({"v":1,"client_id":app.to_string()}))?;
@@ -279,11 +285,12 @@ impl Session {
          .duration_since(UNIX_EPOCH)
          .map_err(io_error)?
          .as_secs();
-      packet(
-         &mut stream,
-         1,
-         &activity(pid, &json!({"type":0,"timestamps":{"start":start}})),
-      )?;
+      let frame = activity(pid, &json!({"type":0,"timestamps":{"start":start}}));
+      let bytes = serde_json::to_vec(&frame).map_err(io_error)?;
+      {
+         let _write = acquire()?;
+         packet_bytes(&mut stream, 1, &bytes)?;
+      }
       let mut session = Self {
          stream,
          pid,
@@ -407,7 +414,11 @@ fn ipc_directory(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> std::path:
       )
 }
 
-pub fn start(app: u64, user: u64) -> Result<Box<dyn Send + Sync>, String> {
+pub fn start<G>(
+   app: u64,
+   user: u64,
+   acquire: &dyn Fn() -> Result<G, String>,
+) -> Result<Box<dyn Send + Sync>, String> {
    if app == 0 {
       return Err("application id must be positive".to_owned());
    }
@@ -419,9 +430,10 @@ pub fn start(app: u64, user: u64) -> Result<Box<dyn Send + Sync>, String> {
       let path = directory.join(format!("discord-ipc-{slot}"));
       #[cfg(windows)]
       let path = std::path::PathBuf::from(format!(r"\\?\pipe\discord-ipc-{slot}"));
+      drop(acquire()?);
       let permit = Slot::acquire(&LIVE)?;
       if let Ok(stream) = connect(&path) {
-         match Session::handshake(stream, app, user, permit) {
+         match Session::handshake(stream, app, user, permit, acquire) {
             Ok(session) => return keep(session),
             Err(err) => last = err,
          }
@@ -431,10 +443,11 @@ pub fn start(app: u64, user: u64) -> Result<Box<dyn Send + Sync>, String> {
 }
 #[cfg(unix)]
 fn connect(path: &std::path::Path) -> io::Result<Stream> {
-   use std::os::fd::AsRawFd;
+   #[cfg(target_os = "macos")]
    let stream = Stream::connect(path)?;
    #[cfg(target_os = "macos")]
    let pid = {
+      use std::os::fd::AsRawFd;
       let mut pid: libc::pid_t = 0;
       let mut size = u32::try_from(std::mem::size_of_val(&pid)).map_err(io::Error::other)?;
       // SAFETY: getsockopt receives a live socket and a sized output buffer.
@@ -453,27 +466,30 @@ fn connect(path: &std::path::Path) -> io::Result<Stream> {
       pid
    };
    #[cfg(target_os = "linux")]
-   let pid = {
-      // SAFETY: ucred contains only integer fields, for getsockopt to fill.
-      let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-      let mut size =
-         u32::try_from(std::mem::size_of_val(&credentials)).map_err(io::Error::other)?;
-      // SAFETY: getsockopt receives a live socket and a sized ucred output
-      // buffer.
-      if unsafe {
-         libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut credentials).cast(),
-            &raw mut size,
-         )
-      } != 0
-      {
-         return Err(io::Error::last_os_error());
-      }
-      credentials.pid
+   let stream = {
+      use rustix::net::{
+         self,
+         AddressFamily,
+         SocketAddrUnix,
+         SocketFlags,
+         SocketType,
+      };
+
+      // A full Unix accept queue returns EAGAIN immediately, so try the next
+      // socket.
+      let socket = net::socket_with(
+         AddressFamily::UNIX,
+         SocketType::STREAM,
+         SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+         None,
+      )?;
+      net::connect(&socket, &SocketAddrUnix::new(path)?)?;
+      Stream::from(socket)
    };
+   #[cfg(target_os = "linux")]
+   let pid = rustix::net::sockopt::socket_peercred(&stream)?
+      .pid
+      .as_raw_pid();
    if u32::try_from(pid).ok() != Some(std::process::id()) {
       return Err(io::Error::other("IPC belongs to another Discord process"));
    }
@@ -687,6 +703,55 @@ mod tests {
    }
 
    #[test]
+   #[cfg(target_os = "linux")]
+   fn full_accept_queue_releases_the_pending_slot() {
+      use std::os::unix::net::UnixListener;
+
+      static COUNT: AtomicUsize = AtomicUsize::new(0);
+      let path = std::env::temp_dir().join(format!("sunbird-backlog-{}", std::process::id()));
+      let listener = UnixListener::bind(&path).unwrap();
+      rustix::net::listen(&listener, 0).unwrap();
+      let _first = connect(&path).unwrap();
+      let (tx, rx) = mpsc::channel();
+      let worker = thread::spawn(move || {
+         let permit = Slot::acquire(&COUNT).unwrap();
+         let result = connect(&path);
+         drop(permit);
+         let _ = tx.send(result);
+      });
+      let result = rx.recv_timeout(FRAME_TIMEOUT);
+      std::fs::remove_file(listener.local_addr().unwrap().as_pathname().unwrap()).unwrap();
+      drop(listener);
+      worker.join().unwrap();
+      assert_eq!(
+         result.unwrap().unwrap_err().kind(),
+         io::ErrorKind::WouldBlock
+      );
+      assert_eq!(COUNT.load(Ordering::Relaxed), 0);
+   }
+
+   #[test]
+   fn revoked_owner_cannot_publish_after_ready() {
+      let (client, mut server) = Stream::pair().unwrap();
+      packet(
+         &mut server,
+         1,
+         &json!({"evt":"READY","data":{"user":{"id":"11"}}}),
+      )
+      .unwrap();
+      server.shutdown(std::net::Shutdown::Write).unwrap();
+      let denied = || Err::<(), _>("revoked".to_owned());
+      let result = Session::handshake(client, 123, 11, Slot::acquire(&LIVE).unwrap(), &denied);
+      assert_eq!(result.err().as_deref(), Some("revoked"));
+      assert_eq!(read_frame(&mut server)["client_id"], "123");
+      assert_eq!(
+         server.read(&mut [0]).unwrap(),
+         0,
+         "activity sent after revocation"
+      );
+   }
+
+   #[test]
    fn refuses_other_accounts_before_setting_activity() {
       let (client, mut server) = Stream::pair().unwrap();
       let worker = std::thread::spawn(move || {
@@ -700,7 +765,9 @@ mod tests {
          let mut byte = [0];
          assert_eq!(server.read(&mut byte).unwrap(), 0);
       });
-      assert!(Session::handshake(client, 123, 11, Slot::acquire(&LIVE).unwrap()).is_err());
+      assert!(
+         Session::handshake(client, 123, 11, Slot::acquire(&LIVE).unwrap(), &|| Ok(())).is_err()
+      );
       worker.join().unwrap();
    }
 
@@ -733,7 +800,7 @@ mod tests {
          assert_eq!(clear["args"]["pid"], set["args"]["pid"]);
          assert!(clear["args"]["activity"].is_null());
       });
-      drop(Session::handshake(client, 123, 11, Slot::acquire(&LIVE).unwrap()).unwrap());
+      drop(Session::handshake(client, 123, 11, Slot::acquire(&LIVE).unwrap(), &|| Ok(())).unwrap());
       worker.join().unwrap();
    }
 
@@ -757,7 +824,7 @@ mod tests {
             assert!(read_frame(&mut server)["args"]["activity"].is_null());
          });
          assert_eq!(
-            Session::handshake(client, 123, 11, Slot::acquire(&LIVE).unwrap())
+            Session::handshake(client, 123, 11, Slot::acquire(&LIVE).unwrap(), &|| Ok(()))
                .err()
                .as_deref(),
             Some("Discord did not confirm the local activity")
