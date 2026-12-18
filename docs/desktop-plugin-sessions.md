@@ -110,6 +110,16 @@ The desktop plugin page shows the GitHub logo and label for URLs that start with
 
 The action is separate from the page footer's lifecycle controls. The URL is publisher metadata. It is not a signature, a provenance check, or a promise that the linked site is trusted.
 
+## Security boundary and failure handling
+
+Activity suppression protects the privacy and lifetime of local presence. The existing `discord_write` grant remains required. An expected account is an assertion about the confirmed front account, not permission to select another account.
+
+Acquisition pins the original retained client. It checks account, client and plugin lifetime in the native update callback and again before resource insertion. Current visibility is read and hidden under one native store guard. Guest restore values and SQLite snapshots do not participate. Native layout validation includes the callback ABI, visibility fields and zero settings index. Unknown layouts, invalid state and unsupported architectures refuse acquisition. The restore setter must be installed first.
+
+Protected creation derives ownership from the host-issued suppression resource. Pending and live operations retain it through clear and connection close. Cancellation, unload, same-name replacement, failed insertion and traps use this ownership rule. ResourceTable ordering cannot release protection before associated cleanup. Restoration targets the original client. Successful explicit disables prevent stale restoration. Clear remains best effort, and restoration can fail. No crash-safe cleanup is guaranteed.
+
+This boundary covers the protected presence APIs. It does not make every consumer REST request an account-bound transaction or recall requests already in flight. Consumers must recheck their run context after asynchronous work and discard stale results. Required hiding must fail closed instead of falling back to ordinary visible presence.
+
 ## Verification
 
 Focused tests cover:
@@ -128,7 +138,32 @@ Focused tests cover:
 - WAV structure, lengths, amplitude bounds, native macOS sound-data initialization and process recovery after pipe backpressure or a hung player.
 - Optional source metadata in Wasm components and JavaScript headers.
 
-These tests use local fixtures. They do not establish live compatibility with every Discord build or operating system. Live IPC ownership checks, native settings calls, visible source actions, and audible playback need client-level evidence. Report the client, OS, build, and any missing evidence in the contribution.
+These tests use local fixtures. They do not establish live compatibility with every Discord build or operating system. Report the client, OS, build and missing evidence separately from fixture results.
+
+### Account isolation coverage
+
+Controlled fixtures use synthetic identities. They cover both account directions, delayed A-B-A transitions, absent identity, retained-client replacement, unload, same-name plugin replacement, cancellation, stale successful results and failed resource insertion. Rejected protected operations must produce no writes or publication on the replacement account. Restoration must target the original retained client.
+
+The teardown fixtures cover pending publication through acknowledgement, timeout, rejection and revocation. They also cover both ResourceTable insertion orders, reused slots, multiple protected sessions and actual Wasm trap teardown. Host cleanup does not assume guest destructors execute after a trap.
+
+### Recorded validation, 2026-12-18
+
+Reviewed upstream revision: `35ee28abfe9cbb7399bf32eb6f5f6635e234a05b`. Matching fork revision: `1075d629e7407683896007310f3c3ac5d99f04fd`.
+
+| Layer | Result and scope |
+| --- | --- |
+| Host library tests | 308 upstream and 309 fork tests pass. Nine isolated runtime tests were also executed separately. |
+| API and native fixtures | SDK-built Wasm probes, WIT compatibility, strict host Clippy and 18 original-native-leaf replay cases pass. |
+| Mutation checks | Six privacy and six earlier lifecycle/audio mutations fail focused regressions. Original bytes were restored before clean validation. |
+| Migrated components | Full components link and instantiate on the upstream head. Matching-fork component trap teardown checks pass. |
+| Account switching | Controlled fixtures only. No live logout/login or account-switch test was performed. |
+| Native privacy release | Both real-client release outcomes pass on the matching fork, as described below. |
+
+The real-client test used Sunbird desktop on macOS 27.2.1 (26B131), arm64. Client Settings reported stable 687742 (`66c2368`), desktop `0.0.421 arm64`. Native bundle metadata separately reported `2.0.100825`. The relevant native settings, desktop platform and host import files were checked byte-identical between the two reviewed revisions.
+
+With no holder, explicit host disable succeeded. Acquisition and release left activity sharing off. After a successful explicit host enable, acquisition hid activity and release restored it to on. Each phase was observed through the client's persisted settings protobuf after six seconds. Both legacy Boolean values were refused without changing visibility. The final setting was off and the diagnostic component was removed. See the [detailed evidence](https://github.com/sunbird-tools/sunbird/pull/787#discussion_r4972927549) and [accepted review finding](https://github.com/sunbird-tools/sunbird/pull/787#discussion_r4972933787).
+
+Live local RPC publication, an acknowledged RPC clear, visible source actions and audible playback remain unverified. Windows, Linux, Intel macOS, other builds and other native layouts were not tested live. Audio subprocess fixtures ran on macOS and do not establish Linux runtime behavior. Full platform checks have toolchain and dependency limits. Root SDK tests required uncached locked talc 5.2.0; the isolated probe used cached talc 5.1.1. Missing checks are not passes.
 
 ## External references
 
