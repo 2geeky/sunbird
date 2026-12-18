@@ -85,7 +85,7 @@ mod tests {
 
 static PLAYBACK: Mutex<Option<SyncSender<bool>>> = Mutex::new(None);
 
-fn start_worker(
+pub fn start_worker(
    backend: impl Fn(bool) -> Result<(), Error> + Send + 'static,
    capacity: usize,
 ) -> Result<SyncSender<bool>, Error> {

@@ -1287,6 +1287,7 @@ name = "phoenix-ui-desktop"
 version = "0.8.5"
 dependencies = [
  "flub",
+ "libc",
  "log",
 ]
 
