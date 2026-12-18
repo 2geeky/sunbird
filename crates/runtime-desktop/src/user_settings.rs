@@ -70,14 +70,23 @@ pub fn set_switch(key: &str, on: bool) -> Result<(), DiscordError> {
 }
 
 fn set_switch_unless_suppressed(client: usize, key: &str, on: bool) -> Result<(), DiscordError> {
-   let held = SUPPRESSED.lock().unwrap_or_else(PoisonError::into_inner);
-   if key == GAME_ACTIVITY && on && held.contains_key(&client) {
-      return Err(DiscordError::SettingRefused {
-         setting: key.to_owned(),
-      });
+   if key != GAME_ACTIVITY {
+      return set_switch_for(client, key, on);
    }
+   let mut held = SUPPRESSED.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some((_, restore)) = held.get_mut(&client) {
+      if on {
+         return Err(DiscordError::SettingRefused {
+            setting: key.to_owned(),
+         });
+      }
+      set_switch_for(client, key, false)?;
+      // An explicit successful disable must survive the final release.
+      *restore = false;
+      return Ok(());
+   }
+   // Do not allow a new suppression between the check and the write.
    let result = set_switch_for(client, key, on);
-   // Keep suppression acquisition and host writes serialized.
    drop(held);
    result
 }
@@ -116,8 +125,7 @@ fn set_switch_for(client: usize, key: &str, on: bool) -> Result<(), DiscordError
 }
 
 struct Suppression {
-   client:  usize,
-   restore: bool,
+   client: usize,
 }
 
 impl Drop for Suppression {
@@ -129,8 +137,10 @@ impl Drop for Suppression {
       {
          return;
       }
-      held.remove(&self.client);
-      if let Err(err) = set_switch_for(self.client, GAME_ACTIVITY, self.restore) {
+      let Some((_, restore)) = held.remove(&self.client) else {
+         return;
+      };
+      if let Err(err) = set_switch_for(self.client, GAME_ACTIVITY, restore) {
          log::error!("restore game activity: {err}");
       }
       // A new holder must not hide activity before the previous restore
@@ -155,7 +165,7 @@ fn suppress_for(client: usize, restore: bool) -> Result<Box<dyn Send + Sync>, Di
    }
    let restore = held.get(&client).map_or(restore, |(_, restore)| *restore);
    set_switch_for(client, GAME_ACTIVITY, false)?;
-   let value = Arc::new(Suppression { client, restore });
+   let value = Arc::new(Suppression { client });
    held.insert(client, (Arc::downgrade(&value), restore));
    drop(held);
    Ok(Box::new(value))
@@ -221,7 +231,7 @@ mod tests {
          (22, true),
          (44, true),
          (22, false),
-         (11, true)
+         (11, false)
       ]);
       let held = suppress_for(33, false).unwrap();
       let nested = suppress_for(33, true).unwrap();
@@ -229,6 +239,10 @@ mod tests {
       assert_eq!(WRITES.lock().unwrap().last(), Some(&(33, false)));
       drop(nested);
       assert_eq!(&WRITES.lock().unwrap()[7..], [(33, false), (33, false)]);
+      let original = suppress_for(44, true).unwrap();
+      assert!(set_switch_unless_suppressed(44, "other", false).is_ok());
+      drop(original);
+      assert_eq!(WRITES.lock().unwrap().last(), Some(&(44, true)));
       assert!(SUPPRESSED.lock().unwrap().is_empty());
    }
 }
