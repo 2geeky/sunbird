@@ -1065,6 +1065,16 @@ pub trait Platform: Sync {
       Err(DiscordError::NotOnThisPlatform)
    }
 
+   /// Reads and hides the confirmed account's current native setting
+   /// atomically.
+   fn suppress_game_activity_for<'a>(
+      &self,
+      _expected: u64,
+      _acquire: &dyn Fn() -> Result<crate::wasm::ActivityWrite<'a>, String>,
+   ) -> Result<Arc<dyn ActivityProtection>, String> {
+      Err("native activity suppression is unavailable on this platform".to_owned())
+   }
+
    fn start_game_session<'a>(
       &self,
       _application: u64,

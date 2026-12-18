@@ -333,6 +333,32 @@ impl crate::Platform for Platform {
    ) -> Result<Arc<dyn crate::ActivityProtection>, crate::discord::DiscordError> {
       panic!("legacy suppression reached the native setting boundary")
    }
+   fn suppress_game_activity_for<'a>(
+      &self,
+      expected: u64,
+      acquire: &dyn Fn() -> Result<wasm::ActivityWrite<'a>, String>,
+   ) -> Result<Arc<dyn crate::ActivityProtection>, String> {
+      let pending = lock(&SUPPRESSION_PENDING).take();
+      if let Some(wait) = pending {
+         wait.started.send(()).unwrap();
+         wait.resume.recv_timeout(Duration::from_secs(2)).unwrap();
+      }
+      let write = acquire()?;
+      if !CLIENT_VALID.load(Ordering::Acquire) {
+         return Err("native client changed".to_owned());
+      }
+      let mut settings = lock(&NATIVE_SETTINGS);
+      let value = settings.get_mut(&expected).ok_or("no native setting")?;
+      let shown = *value;
+      *value = false;
+      drop(settings);
+      lock(&NATIVE_WRITES).push((expected, false));
+      let held = Arc::new(NativeProtection(expected, shown));
+      drop(write);
+      let completed = lock(&SUPPRESSION_COMPLETED).take();
+      if let Some(done) = completed { done.send(()).unwrap(); }
+      Ok(held)
+   }
    fn start_game_session<'a>(
       &self,
       _: u64,
@@ -610,6 +636,199 @@ fn legacy_wasm_import_returns_a_recoverable_error_without_native_writes() {
       );
       assert!(store.data().table.is_empty());
       assert!(lock(&PUBLISHED).is_empty());
+      host.unload(&plugin.shared.name);
+   }
+}
+
+static NATIVE_SETTINGS: Mutex<BTreeMap<u64, bool>> = Mutex::new(BTreeMap::new());
+static NATIVE_WRITES: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+static SUPPRESSION_PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+
+struct NativeProtection(u64, bool);
+impl crate::ActivityProtection for NativeProtection {
+   fn account(&self) -> u64 {
+      self.0
+   }
+   fn current(&self) -> bool {
+      FRONT.load(Ordering::Acquire) == self.0 && CLIENT_VALID.load(Ordering::Acquire)
+   }
+}
+impl Drop for NativeProtection {
+   fn drop(&mut self) {
+      lock(&NATIVE_SETTINGS).insert(self.0, self.1);
+      lock(&NATIVE_WRITES).push((self.0, self.1));
+   }
+}
+
+#[test]
+#[ignore = "isolated process: installs a synthetic platform"]
+fn account_bound_suppression_reads_native_state_and_discards_late_results() {
+   use std::{
+      future::Future,
+      task::Context,
+   };
+   crate::set_platform(&Platform);
+   for (a, b) in [(true, false), (false, true)] {
+      let (host, plugin, _, mut store) = fixture();
+      *lock(&NATIVE_SETTINGS) = BTreeMap::from([(11, a), (22, b)]);
+      lock(&NATIVE_WRITES).clear();
+      FRONT.store(22, Ordering::Release);
+      CLIENT_VALID.store(true, Ordering::Release);
+      let result = futures::executor::block_on(store.run_concurrent(async |accessor| {
+         <HasSelf<Guest> as discord_write::HostWithStore<Guest>>::suppress_game_activity_for(
+            accessor, 11,
+         )
+         .await
+      }))
+      .unwrap();
+      assert!(result.is_err());
+      assert!(lock(&NATIVE_WRITES).is_empty());
+      assert_eq!(lock(&NATIVE_SETTINGS).get(&22), Some(&b));
+      // Cache access panics in Platform::query, including missing and
+      // wrong-owner caches.
+      FRONT.store(11, Ordering::Release);
+      let resource = futures::executor::block_on(store.run_concurrent(async |accessor| {
+         <HasSelf<Guest> as discord_write::HostWithStore<Guest>>::suppress_game_activity_for(
+            accessor, 11,
+         )
+         .await
+      }))
+      .unwrap()
+      .unwrap();
+      FRONT.store(22, Ordering::Release);
+      store.data_mut().table.delete(resource).unwrap();
+      assert_eq!(*lock(&NATIVE_WRITES), [(11, false), (11, a)]);
+      assert_eq!(lock(&NATIVE_SETTINGS).get(&22), Some(&b));
+      host.unload(&plugin.shared.name);
+   }
+   for exit in ["switch", "return", "cancel", "client"] {
+      let (host, plugin, _, mut store) = fixture();
+      FRONT.store(11, Ordering::Release);
+      CLIENT_VALID.store(true, Ordering::Release);
+      *lock(&NATIVE_SETTINGS) = BTreeMap::from([(11, true), (22, false)]);
+      lock(&NATIVE_WRITES).clear();
+      let (started, waiting) = mpsc::channel();
+      let (resume, next) = mpsc::channel();
+      *lock(&SUPPRESSION_PENDING) = Some(Pending {
+         events: Arc::new(Mutex::new(Vec::new())),
+         started,
+         resume: next,
+         completed: None,
+      });
+      let mut call = Box::pin(store.run_concurrent(async |accessor| {
+         <HasSelf<Guest> as discord_write::HostWithStore<Guest>>::suppress_game_activity_for(
+            accessor, 11,
+         )
+         .await
+      }));
+      let waker = futures::task::noop_waker();
+      assert!(
+         call
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+      );
+      waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+      FRONT.store(22, Ordering::Release);
+      lock(&NATIVE_SETTINGS).insert(11, false);
+      match exit {
+         "return" => FRONT.store(11, Ordering::Release),
+         "cancel" => plugin.stop(Lifecycle::Off),
+         "client" => {
+            FRONT.store(11, Ordering::Release);
+            CLIENT_VALID.store(false, Ordering::Release);
+         },
+         _ => (),
+      }
+      resume.send(()).unwrap();
+      let result = futures::executor::block_on(call).unwrap();
+      if exit == "return" {
+         store.data_mut().table.delete(result.unwrap()).unwrap();
+         assert_eq!(*lock(&NATIVE_WRITES), [(11, false), (11, false)]);
+      } else {
+         assert!(result.is_err());
+         assert!(lock(&NATIVE_WRITES).is_empty());
+      }
+      assert_eq!(lock(&NATIVE_SETTINGS).get(&22), Some(&false));
+      host.unload(&plugin.shared.name);
+   }
+}
+
+#[test]
+#[ignore = "isolated process: requires SUNBIRD_OFFLINE_COMPONENT with the account-bound API probe"]
+fn wasm_account_bound_acquisition_and_protected_session_complete_together() {
+   crate::set_platform(&Platform);
+   let bytes = std::fs::read(std::env::var_os("SUNBIRD_OFFLINE_COMPONENT").unwrap()).unwrap();
+   for (front, shown) in [(11, true), (11, false), (22, false)] {
+      FRONT.store(front, Ordering::Release);
+      CLIENT_VALID.store(true, Ordering::Release);
+      *lock(&NATIVE_SETTINGS) = BTreeMap::from([(11, shown), (22, false)]);
+      lock(&NATIVE_WRITES).clear();
+      lock(&PUBLISHED).clear();
+      let (host, plugin, _, mut store) = fixture();
+      let component = Component::new(&host.engine, &bytes).unwrap();
+      let pre = host.linker.instantiate_pre(&component).unwrap();
+      crate::wasm::session::arm(&mut store, Duration::from_secs(10));
+      let instance = futures::executor::block_on(pre.instantiate_async(&mut store)).unwrap();
+      let exports = Exports::load(&mut store, &pre, &instance).unwrap();
+      let result = futures::executor::block_on(
+         store.run_concurrent(async |accessor| exports.lifecycle.call_init(accessor).await),
+      )
+      .unwrap()
+      .unwrap();
+      if front == 11 {
+         result.unwrap();
+         assert_eq!(*lock(&NATIVE_WRITES), [(11, false), (11, shown)]);
+         assert_eq!(*lock(&PUBLISHED), [11]);
+      } else {
+         assert_eq!(
+            result.unwrap_err(),
+            "suppression requires the confirmed front account"
+         );
+         assert!(lock(&NATIVE_WRITES).is_empty());
+         assert!(lock(&PUBLISHED).is_empty());
+      }
+      assert!(store.data().table.is_empty());
+      assert_eq!(lock(&NATIVE_SETTINGS).get(&22), Some(&false));
+      host.unload(&plugin.shared.name);
+   }
+}
+
+
+static SUPPRESSION_COMPLETED: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+
+#[test]
+#[ignore = "isolated process: installs a synthetic platform"]
+fn suppression_revalidates_success_after_await_and_failed_resource_insertion() {
+   use std::{future::Future, task::Context};
+   crate::set_platform(&Platform);
+   for exit in ["switch", "cancel", "client", "table"] {
+      let (host, plugin, _, mut store) = fixture();
+      FRONT.store(11, Ordering::Release);
+      CLIENT_VALID.store(true, Ordering::Release);
+      *lock(&NATIVE_SETTINGS) = BTreeMap::from([(11, true), (22, false)]);
+      lock(&NATIVE_WRITES).clear();
+      if exit == "table" { store.data_mut().table.set_max_capacity(0); }
+      let (done, completed) = mpsc::channel();
+      *lock(&SUPPRESSION_COMPLETED) = Some(done);
+      let mut call = Box::pin(store.run_concurrent(async |accessor| {
+         <HasSelf<Guest> as discord_write::HostWithStore<Guest>>::suppress_game_activity_for(accessor, 11).await
+      }));
+      let waker = futures::task::noop_waker();
+      assert!(call.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+      completed.recv_timeout(Duration::from_secs(2)).unwrap();
+      assert_eq!(*lock(&NATIVE_WRITES), [(11, false)]);
+      match exit {
+         "switch" => FRONT.store(22, Ordering::Release),
+         "cancel" => plugin.stop(Lifecycle::Off),
+         "client" => CLIENT_VALID.store(false, Ordering::Release),
+         _ => (),
+      }
+      let result = futures::executor::block_on(call).unwrap();
+      assert!(result.is_err());
+      assert!(store.data().table.is_empty());
+      assert_eq!(*lock(&NATIVE_WRITES), [(11, false), (11, true)]);
+      assert_eq!(lock(&NATIVE_SETTINGS).get(&22), Some(&false));
       host.unload(&plugin.shared.name);
    }
 }

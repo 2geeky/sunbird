@@ -1,6 +1,8 @@
 //! Desktop User Settings: page 24, the sidebar and page changes the runtime
 //! adds Sunbird's entry with, and the client's optimistic message delete.
 
+pub mod activity;
+
 use std::collections::HashMap;
 
 use phoenix_hook::{
