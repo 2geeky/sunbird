@@ -928,8 +928,13 @@ impl Platform for Desktop {
       user_settings::suppress(restore_shown)
    }
 
-   fn start_game_session(&self, application: u64, user: u64) -> Result<Box<dyn Send + Sync>, String> {
-      game_session::start(application, user)
+   fn start_game_session<'a>(
+      &self,
+      application: u64,
+      user: u64,
+      acquire: &dyn Fn() -> Result<phoenix_runtime::wasm::ActivityWrite<'a>, String>,
+   ) -> Result<Box<dyn Send + Sync>, String> {
+      game_session::start(application, user, acquire)
    }
 
    fn set_account_switch(&self, key: &str, on: bool) -> Result<(), DiscordError> {

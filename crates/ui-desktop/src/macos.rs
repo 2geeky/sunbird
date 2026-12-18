@@ -121,6 +121,17 @@ extern "C" fn sound_finished(_this: Id, _selector: Sel, sound: Id, success: bool
    }
 }
 
+fn sound_delegate(cache: &OnceLock<usize>, create: impl FnOnce() -> Id) -> Result<Id, Error> {
+   if let Some(&delegate) = cache.get() {
+      return Ok(delegate as Id);
+   }
+   let delegate = create();
+   if delegate.is_null() {
+      return Err(Error::Unsupported);
+   }
+   Ok(*cache.get_or_init(|| delegate as usize) as Id)
+}
+
 fn start_sound(wave: &[u8], tx: mpsc::Sender<bool>) -> Result<usize, Error> {
    static DELEGATE: OnceLock<usize> = OnceLock::new();
    // SAFETY: on_main runs this inside AppKit's main loop. NSData copies the
@@ -134,7 +145,7 @@ fn start_sound(wave: &[u8], tx: mpsc::Sender<bool>) -> Result<usize, Error> {
       ) {
          return Err(Error::Unsupported);
       }
-      let delegate = *DELEGATE.get_or_init(|| {
+      let delegate = sound_delegate(&DELEGATE, || {
          let types = if cfg!(target_arch = "aarch64") {
             c"v@:@B"
          } else {
@@ -144,11 +155,8 @@ fn start_sound(wave: &[u8], tx: mpsc::Sender<bool>) -> Result<usize, Error> {
             c"sound:didFinishPlaying:",
             sound_finished as *const c_void,
             types,
-         )]) as usize
-      }) as Id;
-      if delegate.is_null() {
-         return Err(Error::Unsupported);
-      }
+         )])
+      })?;
       let data = send_bytes(
          class(c"NSData"),
          sel(c"dataWithBytes:length:"),
@@ -524,6 +532,15 @@ mod sound_tests {
 
    #[link(name = "AppKit", kind = "framework")]
    unsafe extern "C" {}
+
+   #[test]
+   fn failed_sound_delegate_creation_is_retryable() {
+      let cache = OnceLock::new();
+      let valid = ptr::dangling_mut::<c_void>();
+      assert!(sound_delegate(&cache, ptr::null_mut).is_err());
+      assert_eq!(sound_delegate(&cache, || valid).unwrap(), valid);
+      assert_eq!(sound_delegate(&cache, ptr::null_mut).unwrap(), valid);
+   }
 
    #[test]
    fn only_the_current_sound_can_report_playback_success_or_failure() {

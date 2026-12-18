@@ -1477,9 +1477,19 @@ impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
 impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
    async fn start_game_session(accessor: &Accessor<T, Self>, application: u64) -> Result<Resource<GameSession>, String> {
       let user = crate::account::current_user().ok_or("no confirmed account")?;
+      let session = accessor.with(|mut access| access.get().session.clone());
       let held = off_thread(&owner(accessor), move || {
-         if crate::account::current_user() != Some(user) { return Err("account changed before local activity".to_owned()); }
-         crate::platform().ok_or("runtime not started")?.start_game_session(application, user)
+         let plugin = session
+            .upgrade()
+            .and_then(|owner| owner.plugin.upgrade())
+            .ok_or("plugin session ended")?;
+         let acquire = || {
+            if crate::account::current_user() != Some(user) {
+               return Err("account changed before local activity".to_owned());
+            }
+            plugin.activity_write(&session)
+         };
+         crate::platform().ok_or("runtime not started")?.start_game_session(application, user, &acquire)
       }).await.ok_or("no thread")??;
       if crate::account::current_user() != Some(user) { return Err("account changed during local activity".to_owned()); }
       accessor.with(|mut access| access.get().table.push(GameSession { _held: held })).map_err(|err| err.to_string())

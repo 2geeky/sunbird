@@ -24,9 +24,13 @@ resource game-session;
 start-game-session: async func(application: snowflake) -> result<game-session, string>;
 ```
 
-The runtime captures the confirmed account before starting native work. It checks the account again before connection work and before returning the resource to the plugin.
+The runtime captures the confirmed account before starting native work. It checks the account again before each connection attempt, before the activity write and before returning the resource to the plugin.
 
 The desktop backend checks candidate IPC sockets or named pipes. It requires the server process ID to match the process running the host. It then requires the account ID in Discord's `READY` response to match the captured account. A positive application ID is required.
+
+On Linux, a full accept queue makes the host skip that socket immediately.
+
+The activity write and plugin unload use the same lifecycle lock. An attempt from an unloaded or replaced instance cannot start a new write. The lock is released before waiting for a reply.
 
 On success, the host sends `SET_ACTIVITY` with a start timestamp. It waits for the matching command acknowledgement. Only then does it return a session resource. The session worker services IPC pings while the resource is held.
 
