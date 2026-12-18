@@ -87,7 +87,7 @@ Desktop JavaScript exposes the same cues through `phoenix.ui.playSound("complete
 | --- | --- | --- |
 | macOS | `NSSound` plays copied WAV data on the main thread. | The worker checks the delegate result. It logs failed playback or a missing callback after three seconds. |
 | Windows | Synchronous `PlaySoundW` on the playback worker with the generated in-memory WAV. | Backend failures are logged. |
-| Linux | `aplay --quiet -` fed through stdin by the playback worker. | Backend failures are logged. The worker waits for the child even if writing fails. `aplay` must be installed. |
+| Linux | `aplay --quiet -` fed through stdin by the playback worker. | Backend failures are logged. Input writing and process completion share a three-second deadline. On failure the worker closes input, terminates the child and reaps it before the next cue. `aplay` must be installed. |
 
 Playback is asynchronous. A successful call means the host queued the request. It does not prove that the user heard it. Plugins should provide a setting for optional cues and retain a useful visual completion state.
 
