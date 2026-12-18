@@ -1530,6 +1530,49 @@ async fn start_game_session<T: Send>(
 }
 
 impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
+   async fn suppress_game_activity_for(
+      accessor: &Accessor<T, Self>,
+      expected_account: u64,
+   ) -> Result<Resource<ActivitySuppression>, String> {
+      if crate::account::current_user() != Some(expected_account) {
+         return Err("suppression requires the confirmed front account".to_owned());
+      }
+      let session = accessor.with(|mut access| access.get().session.clone());
+      let instance = session.clone();
+      let held = off_thread(&owner(accessor), move || {
+         let plugin = session
+            .upgrade()
+            .and_then(|owner| owner.plugin.upgrade())
+            .ok_or("plugin session ended")?;
+         let acquire = || {
+            if crate::account::current_user() != Some(expected_account) {
+               return Err("account changed before suppression".to_owned());
+            }
+            plugin.activity_write(&session)
+         };
+         crate::platform()
+            .ok_or("runtime not started")?
+            .suppress_game_activity_for(expected_account, &acquire)
+      })
+      .await
+      .ok_or("no thread")??;
+      accessor.with(|mut access| {
+         let guest = access.get();
+         let plugin = instance
+            .upgrade()
+            .and_then(|owner| owner.plugin.upgrade())
+            .ok_or("plugin session ended")?;
+         let _write = plugin.activity_write(&instance)?;
+         if held.account() != expected_account || !held.current() {
+            return Err("account or native client changed during suppression".to_owned());
+         }
+         guest
+            .table
+            .push(ActivitySuppression { held })
+            .map_err(|err| err.to_string())
+      })
+   }
+
    async fn start_game_session(
       accessor: &Accessor<T, Self>,
       application: u64,

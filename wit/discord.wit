@@ -120,6 +120,10 @@ interface discord-write {
    /// Legacy ABI. Returns a recoverable error before any setting write.
    /// A Boolean cannot prove its source account or current native setting.
    suppress-game-activity: func(restore-shown: bool) -> result<activity-suppression, string>;
+   /// Reads and hides the confirmed front account's native setting in one update.
+   /// Rejects a different account, ended plugin or uncalibrated native build.
+   /// Holders share the original value. The last release restores that client's value.
+   suppress-game-activity-for: async func(expected-account: snowflake) -> result<activity-suppression, string>;
    resource activity-suppression;
    /// A Rich Presence session on this process and account's local IPC socket.
    /// The desktop host permits up to 16 sessions, including pending connections.

@@ -9,6 +9,7 @@ Quest enrollment, progress reporting, and reward claims remain plugin responsibi
 | Interface | Addition | Grant | Platforms |
 | --- | --- | --- | --- |
 | `sunbird:plugin/discord-write` | `start-game-session(application: snowflake)` | `discord_write` | Desktop. |
+| `sunbird:plugin/discord-write` | `suppress-game-activity-for(expected-account)` | `discord_write` | Calibrated arm64 desktop builds. |
 | `sunbird:plugin/discord-write` | `suppress-game-activity(restore-shown: bool)` | `discord_write` | Legacy ABI, returns an error. |
 | `sunbird:plugin/discord-write` | `start-game-session-protected(application, protection)` | `discord_write` | Desktop, requires a valid suppression resource. |
 | `sunbird:plugin/ui` | `play-sound(cue: sound)` | Base UI interface. | Desktop. |
@@ -51,14 +52,18 @@ The WIT contract is:
 
 ```wit
 resource activity-suppression;
-suppress-game-activity: func(restore-shown: bool) -> result<activity-suppression, string>;
+suppress-game-activity-for: async func(expected-account: snowflake) -> result<activity-suppression, string>;
 ```
 
 The legacy import keeps its original synchronous ABI and resource type. It now returns a descriptive error before any platform access or setting write, for both Boolean values. A Boolean cannot identify its source account. Even an account-owned cached value does not prove the current native setting.
 
 Existing components can still link. Their hidden mode is unavailable through this import. A plugin that requires hiding must stop presence creation when acquisition fails. This is degraded compatibility.
 
-An account-bound replacement requires a verified current native setting reader. The available cache reader cannot establish freshness, so no replacement acquisition operation is exposed yet. Do not infer true from a missing setting, a decoding error, an account cache, or a previous process's data.
+The additive asynchronous operation checks the expected account against the confirmed front account. It pins a retained native client. It reads the current native visibility and hides it in the same native store update callback. It uses no SQLite snapshot or guest-provided value. Account, client and plugin instance are checked before the callback and before resource insertion. Cancellation or a stale result releases the resource through normal cleanup.
+
+The native bridge reuses the setter's snapshot adapter and mutation callback. The locator derives their addresses and field offsets from the running build. It validates the callback ABI and refuses unknown layouts. The current calibration supports arm64. Other architectures and unrecognized builds return a recoverable error before setting mutation. A missing status or unset visibility uses the native default, shown. Invalid tags return an error.
+
+Host setting writes and suppression cycles use the existing activity mutex. Fresh reads and hiding use the same native store guard, so no snapshot crosses an unlocked interval. Shared holders keep the first value. No lifecycle lock is held while waiting for the native store guard or an asynchronous result.
 
 The native holder implementation keeps its existing client-scoped sharing, successful host disable protection, expired Weak transfer and stale destructor checks. Successful explicit enables clear idle disable protection. Failed writes preserve it. Native restoration remains pinned to the original retained client.
 
@@ -70,11 +75,11 @@ start-game-session-protected: async func(application: snowflake, protection: bor
 
 This additive operation binds publication to the suppression's account and retained client. It also checks the requesting plugin instance. It retains its own suppression reference before native work starts. Pending work and live sessions keep that reference until clear has been attempted and the connection has closed. Wasm resource destruction order cannot release the associated protection early.
 
-Cancellation, a trap, unload, rejected publication, timeout and failed resource insertion follow the same ownership rule. The lifecycle lock covers only publication authorization and its nonblocking write. It never covers an acknowledgement wait.
+Cancellation, a trap, unload, rejected publication, timeout and failed resource insertion follow the same ownership rule. The lifecycle lock covers only the synchronous native mutation or IPC publication authorization and its nonblocking write. It never covers an acknowledgement wait.
 
 To stop hiding, close the protected session first. Then release the suppression resource. Start an ordinary session if presence should continue without hiding. Dropping only the suppression handle keeps protection while associated sessions or pending operations still exist.
 
-This operation does not supply the missing safe acquisition path. Plugin migration remains blocked until that path is verified. Ordinary unprotected session creation remains available.
+Use `suppress_game_activity_for(expected_account).await?`, then `start_game_session_protected(application, &protection).await?`. If hiding is required, an acquisition error must stop presence creation. Ordinary unprotected session creation remains available for an explicit hide-off choice.
 
 ## Completion sounds
 
