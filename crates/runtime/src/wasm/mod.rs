@@ -331,6 +331,11 @@ enum Lifecycle {
    Failed(String),
 }
 
+/// Holds the requesting instance's lifecycle lock for one nonblocking IPC write.
+pub struct ActivityWrite<'a> {
+   _state: MutexGuard<'a, Lifecycle>,
+}
+
 fn token() -> u64 {
    static NEXT: AtomicU64 = AtomicU64::new(1);
    NEXT.fetch_add(1, Ordering::Relaxed)
@@ -1220,6 +1225,15 @@ impl Plugin {
       }
    }
 
+   fn activity_write(&self, owner: &Weak<Session>) -> Result<ActivityWrite<'_>, String> {
+      let state = lock(&self.state);
+      if matches!(&*state, Lifecycle::Running { session, .. } if Arc::as_ptr(session) == owner.as_ptr()) {
+         Ok(ActivityWrite { _state: state })
+      } else {
+         Err("plugin session ended".to_owned())
+      }
+   }
+
    fn requested(&self) -> bool {
       match *lock(&self.state) {
          Lifecycle::Unsupported { requested } => requested,
@@ -1587,6 +1601,42 @@ mod platform_tests {
       assert!(plugin.session().is_none());
       assert!(host.toggled().0.iter().any(|enabled| enabled == name));
       host.unload(name);
+   }
+
+   #[test]
+   fn activity_writes_are_exclusive_to_the_current_plugin_instance() {
+      let bytes = component(r#"{"enabled":false}"#);
+      let dir = std::env::temp_dir().join("sunbird-activity-owner-test");
+      let host = start(&dir).unwrap();
+      let name = "activity-owner-fixture";
+      let choices = Choices::default();
+      let checked = host.check_for_choices(name, &bytes, &choices).unwrap();
+      host.load_checked(
+         name,
+         Source::Bytes(bytes.clone().into()),
+         &bytes,
+         choices,
+         checked,
+         dir.join("storage.json"),
+      );
+      let plugin = host.plugin(name).unwrap();
+      let install = || {
+         let session = Arc::new(Session::new(Arc::clone(&plugin.shared), Arc::downgrade(&plugin)));
+         let owner = Arc::downgrade(&session);
+         *lock(&plugin.state) = Lifecycle::Running { session, traps: 0 };
+         owner
+      };
+      let first = install();
+      let write = plugin.activity_write(&first).unwrap();
+      assert!(plugin.state.try_lock().is_err());
+      drop(write);
+      plugin.stop(Lifecycle::Off);
+      assert!(plugin.activity_write(&first).is_err());
+      let second = install();
+      assert!(plugin.activity_write(&first).is_err());
+      assert!(plugin.activity_write(&second).is_ok());
+      host.unload(name);
+      assert!(plugin.activity_write(&second).is_err());
    }
 
    #[test]

@@ -1054,7 +1054,12 @@ pub trait Platform: Sync {
       Err(DiscordError::NotOnThisPlatform)
    }
 
-   fn start_game_session(&self, _application: u64, _user: u64) -> Result<Box<dyn Send + Sync>, String> {
+   fn start_game_session<'a>(
+      &self,
+      _application: u64,
+      _user: u64,
+      _acquire: &dyn Fn() -> Result<crate::wasm::ActivityWrite<'a>, String>,
+   ) -> Result<Box<dyn Send + Sync>, String> {
       Err("local game sessions are unavailable on this platform".to_owned())
    }
 
