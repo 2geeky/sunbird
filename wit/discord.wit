@@ -117,12 +117,15 @@ interface discord-write {
    /// Changes whether Discord shares the games the account plays, through Discord's own user
    /// settings update. Desktop only.
    set-game-activity: async func(shown: bool) -> result<_, string>;
-   /// Hides activity until the last holder releases it, including on plugin unload.
+   /// Hides activity from host setting writes until the last holder releases it.
+   /// Direct Discord setting changes can override this. Plugin unload releases its holders.
    /// `restore-shown` is the account's value read before acquiring the first holder.
+   /// A successful host disable while held keeps activity off after release.
    /// Restoration targets that same client, even after an account switch.
    suppress-game-activity: func(restore-shown: bool) -> result<activity-suppression, string>;
    resource activity-suppression;
    /// A Rich Presence session on this process and account's local IPC socket.
+   /// The desktop host permits up to 16 sessions, including pending connections.
    /// Dropping it clears its activity, including on plugin unload. No quest requests.
    start-game-session: async func(application: snowflake) -> result<game-session, string>;
    resource game-session;

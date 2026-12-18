@@ -6,7 +6,14 @@
 use std::{
    collections::HashMap,
    ffi::c_void,
-   sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
+   sync::{
+      Arc,
+      LazyLock,
+      Mutex,
+      OnceLock,
+      PoisonError,
+      Weak,
+   },
 };
 
 use phoenix_runtime::discord::DiscordError;
@@ -59,7 +66,29 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
 /// schedules Discord's settings save. A key that names no switch is refused.
 pub fn set_switch(key: &str, on: bool) -> Result<(), DiscordError> {
    let client = crate::clients::for_front().ok_or(DiscordError::NoSession)?;
-   set_switch_for(client, key, on)
+   set_switch_unless_suppressed(client, key, on)
+}
+
+fn set_switch_unless_suppressed(client: usize, key: &str, on: bool) -> Result<(), DiscordError> {
+   if key != GAME_ACTIVITY {
+      return set_switch_for(client, key, on);
+   }
+   let mut held = SUPPRESSED.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some((_, restore)) = held.get_mut(&client) {
+      if on {
+         return Err(DiscordError::SettingRefused {
+            setting: key.to_owned(),
+         });
+      }
+      set_switch_for(client, key, false)?;
+      // An explicit successful disable must survive the final release.
+      *restore = false;
+      return Ok(());
+   }
+   // Do not allow a new suppression between the check and the write.
+   let result = set_switch_for(client, key, on);
+   drop(held);
+   result
 }
 
 fn set_switch_for(client: usize, key: &str, on: bool) -> Result<(), DiscordError> {
@@ -97,26 +126,31 @@ fn set_switch_for(client: usize, key: &str, on: bool) -> Result<(), DiscordError
 
 struct Suppression {
    client: usize,
-   restore: bool,
 }
 
 impl Drop for Suppression {
    fn drop(&mut self) {
       let mut held = SUPPRESSED.lock().unwrap_or_else(PoisonError::into_inner);
-      let Some(held) = held.as_mut() else { return };
-      if !held.get(&self.client).is_some_and(|(value, _)| std::ptr::eq(value.as_ptr(), self)) {
+      if !held
+         .get(&self.client)
+         .is_some_and(|(value, _)| std::ptr::eq(value.as_ptr(), self))
+      {
          return;
       }
-      held.remove(&self.client);
-      if self.restore {
-         if let Err(err) = set_switch_for(self.client, GAME_ACTIVITY, true) {
-            log::error!("restore game activity: {err}");
-         }
+      let Some((_, restore)) = held.remove(&self.client) else {
+         return;
+      };
+      if let Err(err) = set_switch_for(self.client, GAME_ACTIVITY, restore) {
+         log::error!("restore game activity: {err}");
       }
+      // A new holder must not hide activity before the previous restore
+      // finishes.
+      drop(held);
    }
 }
 
-static SUPPRESSED: Mutex<Option<HashMap<usize, (Weak<Suppression>, bool)>>> = Mutex::new(None);
+type Suppressions = HashMap<usize, (Weak<Suppression>, bool)>;
+static SUPPRESSED: LazyLock<Mutex<Suppressions>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn suppress(restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
    let user = phoenix_runtime::account::current_user().ok_or(DiscordError::NoSession)?;
@@ -126,14 +160,14 @@ pub fn suppress(restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
 
 fn suppress_for(client: usize, restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
    let mut held = SUPPRESSED.lock().unwrap_or_else(PoisonError::into_inner);
-   let held = held.get_or_insert_with(HashMap::new);
    if let Some(value) = held.get(&client).and_then(|(value, _)| value.upgrade()) {
       return Ok(Box::new(value));
    }
    let restore = held.get(&client).map_or(restore, |(_, restore)| *restore);
    set_switch_for(client, GAME_ACTIVITY, false)?;
-   let value = Arc::new(Suppression { client, restore });
+   let value = Arc::new(Suppression { client });
    held.insert(client, (Arc::downgrade(&value), restore));
+   drop(held);
    Ok(Box::new(value))
 }
 
@@ -144,11 +178,18 @@ mod tests {
    static WRITES: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
 
    unsafe extern "C" fn record(
-      out: *mut u8, client: *const c_void, _key: *const u8, _len: usize, value: *const BoolValue,
+      out: *mut u8,
+      client: *const c_void,
+      _key: *const u8,
+      _len: usize,
+      value: *const BoolValue,
    ) -> *mut u8 {
       // SAFETY: set_switch_for supplies live, aligned arguments for this ABI.
       unsafe {
-         WRITES.lock().unwrap().push((*client.cast::<usize>(), (*value).value != 0));
+         WRITES
+            .lock()
+            .unwrap()
+            .push((*client.cast::<usize>(), (*value).value != 0));
          out.cast::<u32>().write_unaligned(u32::MAX);
       }
       out
@@ -157,15 +198,51 @@ mod tests {
    #[test]
    fn restores_only_the_last_holder_and_original_account() {
       SETTER.set(record as *const () as usize).unwrap();
+      WRITES.lock().unwrap().clear();
       let first = suppress_for(11, true).unwrap();
       let second = suppress_for(11, false).unwrap();
       let other = suppress_for(22, false).unwrap();
+      assert!(set_switch_unless_suppressed(11, GAME_ACTIVITY, true).is_err());
+      assert!(set_switch_unless_suppressed(11, "status.show_current_game", false).is_ok());
+      assert!(set_switch_unless_suppressed(22, "other", true).is_ok());
+      assert!(set_switch_unless_suppressed(44, GAME_ACTIVITY, true).is_ok());
       drop(first);
-      assert_eq!(*WRITES.lock().unwrap(), [(11, false), (22, false)]);
+      assert_eq!(*WRITES.lock().unwrap(), [
+         (11, false),
+         (22, false),
+         (11, false),
+         (22, true),
+         (44, true)
+      ]);
       drop(other);
-      assert_eq!(*WRITES.lock().unwrap(), [(11, false), (22, false)]);
+      assert_eq!(*WRITES.lock().unwrap(), [
+         (11, false),
+         (22, false),
+         (11, false),
+         (22, true),
+         (44, true),
+         (22, false)
+      ]);
       drop(second);
-      assert_eq!(*WRITES.lock().unwrap(), [(11, false), (22, false), (11, true)]);
-      assert!(SUPPRESSED.lock().unwrap().as_ref().unwrap().is_empty());
+      assert_eq!(*WRITES.lock().unwrap(), [
+         (11, false),
+         (22, false),
+         (11, false),
+         (22, true),
+         (44, true),
+         (22, false),
+         (11, false)
+      ]);
+      let held = suppress_for(33, false).unwrap();
+      let nested = suppress_for(33, true).unwrap();
+      drop(held);
+      assert_eq!(WRITES.lock().unwrap().last(), Some(&(33, false)));
+      drop(nested);
+      assert_eq!(&WRITES.lock().unwrap()[7..], [(33, false), (33, false)]);
+      let original = suppress_for(44, true).unwrap();
+      assert!(set_switch_unless_suppressed(44, "other", false).is_ok());
+      drop(original);
+      assert_eq!(WRITES.lock().unwrap().last(), Some(&(44, true)));
+      assert!(SUPPRESSED.lock().unwrap().is_empty());
    }
 }

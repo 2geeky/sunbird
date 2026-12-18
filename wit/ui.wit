@@ -569,7 +569,8 @@ interface ui {
    toast: func(text: string);
 
    enum sound { complete, queue-complete }
-   /// A soft generated cue, without changing system volume. Desktop only.
+   /// Queues a soft generated cue without changing system volume. Desktop only.
+   /// A full queue is refused. Later backend failures are logged.
    play-sound: func(cue: sound) -> result<_, ui-error>;
    /// A banner inside Discord naming the plugin, or a system notification where Discord shows
    /// none. It closes after a few seconds unless `sticky`.

@@ -18,7 +18,10 @@ use std::{
    },
    ptr,
    sync::{
+      Mutex,
       Once,
+      OnceLock,
+      PoisonError,
       atomic::{
          AtomicUsize,
          Ordering,
@@ -26,6 +29,7 @@ use std::{
       mpsc,
    },
    thread,
+   time::Duration,
 };
 
 use crate::{
@@ -103,39 +107,117 @@ const fn platform(message: String) -> Error {
    Error::Platform { message }
 }
 
+// The bounded worker plays one cue at a time. Ignore late callbacks for other
+// sounds.
+static COMPLETION: Mutex<Option<(usize, mpsc::Sender<bool>)>> = Mutex::new(None);
+
+extern "C" fn sound_finished(_this: Id, _selector: Sel, sound: Id, success: bool) {
+   let mut pending = COMPLETION.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some((id, tx)) = pending.as_ref()
+      && *id == sound as usize
+   {
+      let _ = tx.send(success);
+      *pending = None;
+   }
+}
+
+fn start_sound(wave: &[u8], tx: mpsc::Sender<bool>) -> Result<usize, Error> {
+   static DELEGATE: OnceLock<usize> = OnceLock::new();
+   // SAFETY: on_main runs this inside AppKit's main loop. NSData copies the
+   // WAV. The process-lifetime delegate implements the NSSoundDelegate BOOL
+   // callback.
+   unsafe {
+      if !send_responds(
+         class(c"NSSound"),
+         sel(c"instancesRespondToSelector:"),
+         sel(c"initWithData:"),
+      ) {
+         return Err(Error::Unsupported);
+      }
+      let delegate = *DELEGATE.get_or_init(|| {
+         let types = if cfg!(target_arch = "aarch64") {
+            c"v@:@B"
+         } else {
+            c"v@:@c"
+         };
+         target_object(c"SunbirdSoundDelegate", &[(
+            c"sound:didFinishPlaying:",
+            sound_finished as *const c_void,
+            types,
+         )]) as usize
+      }) as Id;
+      if delegate.is_null() {
+         return Err(Error::Unsupported);
+      }
+      let data = send_bytes(
+         class(c"NSData"),
+         sel(c"dataWithBytes:length:"),
+         wave.as_ptr().cast(),
+         wave.len(),
+      );
+      let sound = send_id(
+         send(class(c"NSSound"), sel(c"alloc")),
+         sel(c"initWithData:"),
+         data,
+      );
+      if sound.is_null() {
+         return Err(platform("NSSound rejected the cue data".to_owned()));
+      }
+      *COMPLETION.lock().unwrap_or_else(PoisonError::into_inner) = Some((sound as usize, tx));
+      send_id_unit(sound, sel(c"setDelegate:"), delegate);
+      if !send_get_bool(sound, sel(c"play")) {
+         COMPLETION
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+         send_id_unit(sound, sel(c"setDelegate:"), ptr::null_mut());
+         send_unit(sound, sel(c"release"));
+         return Err(platform("NSSound refused the cue".to_owned()));
+      }
+      Ok(sound as usize)
+   }
+}
+
+fn playback_result(rx: &mpsc::Receiver<bool>) -> Result<(), Error> {
+   match rx.recv_timeout(Duration::from_secs(3)) {
+      Ok(true) => Ok(()),
+      Ok(false) => Err(platform("NSSound playback failed".to_owned())),
+      Err(_) => Err(platform("NSSound did not report completion".to_owned())),
+   }
+}
+
 pub struct Host;
 
 impl DesktopHost for Host {
-   fn play_sound(wave: Vec<u8>) -> Result<(), Error> {
-      // SAFETY: NSData copies the WAV. NSSound retains that data and stays
-      // owned until the playback thread releases it.
-      unsafe {
-         if !send_responds(class(c"NSSound"), sel(c"instancesRespondToSelector:"), sel(c"initWithData:")) {
-            return Err(Error::Unsupported);
-         }
-         let pool = send(class(c"NSAutoreleasePool"), sel(c"new"));
-         let data = send_bytes(class(c"NSData"), sel(c"dataWithBytes:length:"), wave.as_ptr().cast(), wave.len());
-         let sound = send_id(send(class(c"NSSound"), sel(c"alloc")), sel(c"initWithData:"), data);
-         let played = !sound.is_null() && send_get_bool(sound, sel(c"play"));
-         send_unit(pool, sel(c"drain"));
-         if !played {
-            send_unit(sound, sel(c"release"));
-            return Err(Error::Platform { message: "NSSound refused the cue".to_owned() });
-         }
-         let sound = sound as usize;
-         if let Err(err) = thread::Builder::new().name("sunbird-sound".to_owned()).spawn(move || {
-            let sound = sound as Id;
-            while send_get_bool(sound, sel(c"isPlaying")) {
-               thread::sleep(std::time::Duration::from_millis(20));
+   fn play_sound(queue: bool) -> Result<(), Error> {
+      let wave = crate::sound::wave(queue);
+      let (started, ready) = mpsc::channel();
+      let (tx, rx) = mpsc::channel();
+      on_main(move || {
+         let _ = started.send(start_sound(&wave, tx));
+      });
+      let id = ready
+         .recv()
+         .map_err(|_| platform("NSSound did not start".to_owned()))??;
+      let result = playback_result(&rx);
+      let stop = COMPLETION
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .take()
+         .is_some();
+      on_main(move || {
+         // SAFETY: start_sound returned an owned sound. The main queue detaches
+         // its delegate and releases it once, before starting the next cue.
+         unsafe {
+            let sound = id as Id;
+            send_id_unit(sound, sel(c"setDelegate:"), ptr::null_mut());
+            if stop {
+               send_get_bool(sound, sel(c"stop"));
             }
             send_unit(sound, sel(c"release"));
-         }) {
-            send_unit(sound as Id, sel(c"stop"));
-            send_unit(sound as Id, sel(c"release"));
-            return Err(Error::Platform { message: err.to_string() });
          }
-      }
-      Ok(())
+      });
+      result
    }
 
    fn pointer() -> Option<Pointer> {
@@ -444,6 +526,20 @@ mod sound_tests {
    unsafe extern "C" {}
 
    #[test]
+   fn only_the_current_sound_can_report_playback_success_or_failure() {
+      let sound = ptr::dangling_mut::<c_void>();
+      for success in [false, true] {
+         let (tx, rx) = mpsc::channel();
+         *COMPLETION.lock().unwrap() = Some((sound as usize, tx));
+         sound_finished(ptr::null_mut(), ptr::null(), ptr::null_mut(), !success);
+         assert!(rx.try_recv().is_err());
+         sound_finished(ptr::null_mut(), ptr::null(), sound, success);
+         assert_eq!(playback_result(&rx).is_ok(), success);
+         assert!(COMPLETION.lock().unwrap().is_none());
+      }
+   }
+
+   #[test]
    fn nssound_accepts_generated_audio_data() {
       let wave = crate::sound::wave(false);
       // SAFETY: AppKit is linked in this test. The selectors have the
@@ -451,8 +547,17 @@ mod sound_tests {
       unsafe {
          let pool = send(class(c"NSAutoreleasePool"), sel(c"new"));
          assert!(!class(c"NSSound").is_null());
-         let data = send_bytes(class(c"NSData"), sel(c"dataWithBytes:length:"), wave.as_ptr().cast(), wave.len());
-         let sound = send_id(send(class(c"NSSound"), sel(c"alloc")), sel(c"initWithData:"), data);
+         let data = send_bytes(
+            class(c"NSData"),
+            sel(c"dataWithBytes:length:"),
+            wave.as_ptr().cast(),
+            wave.len(),
+         );
+         let sound = send_id(
+            send(class(c"NSSound"), sel(c"alloc")),
+            sel(c"initWithData:"),
+            data,
+         );
          assert!(!sound.is_null());
          send_unit(sound, sel(c"release"));
          send_unit(pool, sel(c"drain"));

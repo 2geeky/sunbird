@@ -33,6 +33,12 @@ use phoenix_runtime::located::{
    save as write_cache,
    span,
 };
+#[cfg(x86_desktop)]
+use phoenix_sigs::locate::profiles::{
+   self,
+   FriendRow,
+   ProfileName,
+};
 use phoenix_sigs::{
    Found,
    index::{
@@ -124,11 +130,6 @@ use phoenix_sigs::{
       modal::{
          self,
          Modal,
-      },
-      profiles::{
-         self,
-         FriendRow,
-         ProfileName,
       },
       rail::{
          self,
