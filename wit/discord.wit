@@ -117,20 +117,19 @@ interface discord-write {
    /// Changes whether Discord shares the games the account plays, through Discord's own user
    /// settings update. Desktop only.
    set-game-activity: async func(shown: bool) -> result<_, string>;
-   /// Hides activity from host setting writes until the last holder releases it.
-   /// Direct Discord setting changes can override this. Plugin unload releases its holders.
-   /// `restore-shown` is the account's value read before acquiring the first holder.
-   /// A successful host disable before or during suppression overrides a supplied true.
-   /// This protection lasts for the retained client in this process until an explicit host
-   /// enable succeeds. Restoring false or a failed restoration also retains protection.
-   /// A first holder's supplied false stays false. Direct UI enables do not clear protection.
-   /// Restoration targets that same client, even after an account switch.
+   /// Legacy ABI. Returns a recoverable error before any setting write.
+   /// A Boolean cannot prove its source account or current native setting.
    suppress-game-activity: func(restore-shown: bool) -> result<activity-suppression, string>;
    resource activity-suppression;
    /// A Rich Presence session on this process and account's local IPC socket.
    /// The desktop host permits up to 16 sessions, including pending connections.
-   /// Dropping it clears its activity, including on plugin unload. No quest requests.
+   /// Release and plugin unload attempt to clear activity, then close the connection.
+   /// Discord may have disconnected. No acknowledgement is guaranteed. No quest requests.
    start-game-session: async func(application: snowflake) -> result<game-session, string>;
+   /// Binds publication to this suppression's account and retained client.
+   /// Pending and live work retain protection through clear and connection close.
+   /// To stop hiding, close this session, release suppression, then start unprotected.
+   start-game-session-protected: async func(application: snowflake, protection: borrow<activity-suppression>) -> result<game-session, string>;
    resource game-session;
    /// Turns the account's switch `key` on or off through Discord's own user settings update, as
    /// its own toggles do. `key` is the switch's dotted name in Discord's settings, like
