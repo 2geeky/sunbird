@@ -76,6 +76,36 @@ fn fields(f: Func<'_>) -> Found<(usize, usize)> {
    }
    Ok((tag.cast_unsigned(), shown.cast_unsigned()))
 }
+fn zero_index(steps: &[&crate::index::Step]) -> bool {
+   steps.windows(4).any(|w| {
+      let (
+         Op::Store {
+            value: crate::index::Value::Reg(31),
+            base: 31,
+            offset: slot,
+            size: 4,
+         },
+         Op::Offset {
+            reg: index,
+            base: 31,
+            offset: point,
+         },
+         Op::Offset {
+            reg: value,
+            base: 31,
+            ..
+         },
+         Op::StorePair {
+            values, size: 8, ..
+         },
+      ) = (w[0].op, w[1].op, w[2].op, w[3].op)
+      else {
+         return false;
+      };
+      slot == point && values == [index, value]
+   })
+}
+
 pub fn locate(ix: &Index<'_>) -> Found<Update> {
    if ix.isa != Isa::Aarch64 {
       return Err("native update ABI not calibrated for this ISA".into());
@@ -112,6 +142,9 @@ pub fn locate(ix: &Index<'_>) -> Found<Update> {
          .any(|s| matches!(s.native, Native::Arm64(Insn::Other(0xB241_07E9))))
    {
       return Err("native Boolean branch".into());
+   }
+   if !zero_index(&body) {
+      return Err("native settings index is not zero".into());
    }
    let tables = body
       .iter()
@@ -344,5 +377,17 @@ mod tests {
          &[0xAA0003F4, 0xF84D0E88, 0xF100091F, 0x39058033, 0xD65F03C0],
          |ix| assert!(fields(ix.func(crate::index::test_image::BASE).unwrap()).is_err()),
       );
+   }
+   #[test]
+   fn settings_index_must_be_zero_and_passed_to_the_adapter() {
+      for (store, accepted) in [(0xB90053FF, true), (0xB90053E0, false)] {
+         arm64(
+            &[store, 0x910143E8, 0x910083E9, 0xA93427A8, 0xD65F03C0],
+            |ix| {
+               let steps = ix.func(crate::index::test_image::BASE).unwrap().steps();
+               assert_eq!(zero_index(&steps.iter().collect::<Vec<_>>()), accepted);
+            },
+         );
+      }
    }
 }
