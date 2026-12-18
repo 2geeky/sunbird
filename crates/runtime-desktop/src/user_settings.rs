@@ -16,7 +16,11 @@ use std::{
    },
 };
 
-use phoenix_runtime::discord::DiscordError;
+use phoenix_runtime::{
+   ActivityProtection,
+   account::FrontAccount,
+   discord::DiscordError,
+};
 
 /// `status.show_current_game`'s dotted key in Discord's settings handler.
 pub const GAME_ACTIVITY: &str = "status.show_current_game";
@@ -53,6 +57,7 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
          match crate::sret_wrap(func) {
             Ok(call) => {
                let _ = SETTER.set(call);
+               crate::activity_update::install(ix);
             },
             Err(err) => log::warn!("user settings set: {err}"),
          }
@@ -164,33 +169,84 @@ enum Activity {
 static ACTIVITY: LazyLock<Mutex<HashMap<usize, Activity>>> =
    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub fn suppress(restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
-   let user = phoenix_runtime::account::current_user().ok_or(DiscordError::NoSession)?;
-   let client = crate::clients::for_user(user).ok_or(DiscordError::NoSession)?;
-   suppress_for(client, restore)
+struct Protection {
+   user:   u64,
+   client: usize,
+   _held:  Box<dyn Send + Sync>,
 }
 
-fn suppress_for(client: usize, restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
+impl ActivityProtection for Protection {
+   fn account(&self) -> u64 {
+      self.user
+   }
+
+   fn current(&self) -> bool {
+      phoenix_runtime::platform().is_some_and(|platform| {
+         platform.front_account() == FrontAccount::User(self.user)
+      }) && crate::clients::for_user(self.user) == Some(self.client)
+   }
+}
+
+pub fn suppress<'a>(
+   expected: u64,
+   acquire: &dyn Fn() -> Result<phoenix_runtime::wasm::ActivityWrite<'a>, String>,
+) -> Result<Arc<dyn ActivityProtection>, String> {
+   let client = crate::clients::for_user(expected).ok_or("no retained native client")?;
+   let check = || {
+      if phoenix_runtime::platform().map(phoenix_runtime::Platform::front_account)
+         != Some(FrontAccount::User(expected))
+         || crate::clients::for_user(expected) != Some(client)
+      {
+         return Err("account or native client changed before suppression".to_owned());
+      }
+      acquire()
+   };
+   let held = suppress_with(client, &check, || {
+      crate::activity_update::hide(client, &check)
+   })?;
+   Ok(Arc::new(Protection {
+      user: expected,
+      client,
+      _held: held,
+   }))
+}
+
+fn suppress_with<G>(
+   client: usize,
+   check: &dyn Fn() -> Result<G, String>,
+   hide: impl FnOnce() -> Result<bool, String>,
+) -> Result<Box<dyn Send + Sync>, String> {
    let mut activity = ACTIVITY.lock().unwrap_or_else(PoisonError::into_inner);
    let restore = match activity.get(&client) {
       Some(Activity::Held { holder, restore }) => {
          if let Some(value) = holder.upgrade() {
+            let _write = check()?;
             return Ok(Box::new(value));
          }
          // The last holder's destructor may still be waiting for this lock.
-         *restore
+         Some(*restore)
       },
-      Some(Activity::Disabled) => false,
-      None => restore,
+      Some(Activity::Disabled) => Some(false),
+      None => None,
    };
-   set_switch_for(client, GAME_ACTIVITY, false)?;
+   // Native reads and mutation share Discord's update guard. No snapshot
+   // survives an unlocked interval or a completed suppression cycle.
+   let shown = hide()?;
    let value = Arc::new(Suppression { client });
    activity.insert(client, Activity::Held {
-      holder: Arc::downgrade(&value),
-      restore,
+      holder:  Arc::downgrade(&value),
+      restore: restore.unwrap_or(shown),
    });
    drop(activity);
    Ok(Box::new(value))
+}
+
+#[cfg(test)]
+fn suppress_for(client: usize, restore: bool) -> Result<Box<dyn Send + Sync>, String> {
+   suppress_with(client, &|| Ok(()), || {
+      set_switch_for(client, GAME_ACTIVITY, false).map_err(|err| err.to_string())?;
+      Ok(restore)
+   })
 }
 
 #[cfg(test)]
@@ -211,15 +267,21 @@ mod tests {
       // SAFETY: set_switch_for supplies live, aligned arguments for this ABI.
       unsafe {
          let write = (*client.cast::<usize>(), (*value).value != 0);
-         ATTEMPTS.lock().unwrap().push(write);
-         let mut failure = FAIL_NEXT.lock().unwrap();
+         ATTEMPTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(write);
+         let mut failure = FAIL_NEXT.lock().unwrap_or_else(PoisonError::into_inner);
          let failed = *failure == Some(write);
          if failed {
             *failure = None;
          }
          drop(failure);
          if !failed {
-            WRITES.lock().unwrap().push(write);
+            WRITES
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .push(write);
          }
          out.cast::<u32>()
             .write_unaligned(if failed { 0 } else { u32::MAX });
@@ -249,6 +311,30 @@ mod tests {
          set_switch_unless_suppressed(client, GAME_ACTIVITY, true).unwrap();
       }
       assert!(ACTIVITY.lock().unwrap().is_empty());
+      uses_fresh_native_values_for_repeated_cycles();
+      assert!(ACTIVITY.lock().unwrap().is_empty());
+   }
+
+   fn uses_fresh_native_values_for_repeated_cycles() {
+      for shown in [true, false, true] {
+         WRITES.lock().unwrap().clear();
+         ATTEMPTS.lock().unwrap().clear();
+         let first = suppress_with(111, &|| Ok(()), || {
+            set_switch_for(111, GAME_ACTIVITY, false).unwrap();
+            Ok(shown)
+         })
+         .unwrap();
+         let second = suppress_with(111, &|| Ok(()), || panic!("shared holder reread")).unwrap();
+         drop(first);
+         assert_eq!(*ATTEMPTS.lock().unwrap(), [(111, false)]);
+         drop(second);
+         assert_eq!(*ATTEMPTS.lock().unwrap(), [(111, false), (111, shown)]);
+         assert_eq!(*WRITES.lock().unwrap(), [(111, false), (111, shown)]);
+         set_switch_unless_suppressed(111, GAME_ACTIVITY, true).unwrap();
+      }
+      let failed = suppress_with(111, &|| Ok(()), || Err("native read refused".to_owned()));
+      assert!(failed.is_err());
+      assert!(!ACTIVITY.lock().unwrap().contains_key(&111));
    }
 
    fn restores_original_client() {
@@ -344,32 +430,53 @@ mod tests {
    fn shares_concurrent_holders() {
       let (done_tx, done_rx) = std::sync::mpsc::channel();
       let worker = std::thread::spawn(move || {
-         for reverse in [false, true] {
-            assert!(!ACTIVITY.lock().unwrap().contains_key(&66));
+         for (case, (reverse, disabled)) in [(false, false), (true, false), (false, true), (true, true)].into_iter().enumerate() {
+            let client = 660 + case;
+            assert!(!ACTIVITY.lock().unwrap().contains_key(&client));
+            let start = WRITES.lock().unwrap().len();
+            let attempts = ATTEMPTS.lock().unwrap().len();
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let first = suppress_for(66, true).unwrap();
+            let first = suppress_for(client, true).unwrap();
             let thread = std::thread::spawn(move || {
-               let second = suppress_for(66, false).unwrap();
+               let second = suppress_for(client, false).unwrap();
                ready_tx.send(()).unwrap();
-               release_rx.recv().unwrap();
+               release_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
                drop(second);
             });
-            ready_rx.recv().unwrap();
-            let start = WRITES.lock().unwrap().len();
-            assert!(set_switch_unless_suppressed(66, GAME_ACTIVITY, true).is_err());
+            ready_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            if disabled {
+               set_switch_unless_suppressed(client, GAME_ACTIVITY, false).unwrap();
+            }
+            assert!(set_switch_unless_suppressed(client, GAME_ACTIVITY, true).is_err());
+            let writes = WRITES.lock().unwrap().len();
             if reverse {
                release_tx.send(()).unwrap();
                thread.join().unwrap();
-               assert_eq!(WRITES.lock().unwrap().len(), start);
+               assert_eq!(WRITES.lock().unwrap().len(), writes);
                drop(first);
             } else {
                drop(first);
-               assert_eq!(WRITES.lock().unwrap().len(), start);
+               assert_eq!(WRITES.lock().unwrap().len(), writes);
                release_tx.send(()).unwrap();
                thread.join().unwrap();
             }
-            assert_eq!(&WRITES.lock().unwrap()[start..], [(66, true)]);
+            let mut expected = vec![(client, false)];
+            if disabled {
+               expected.push((client, false));
+            }
+            expected.push((client, !disabled));
+            assert_eq!(&WRITES.lock().unwrap()[start..], expected);
+            assert_eq!(&ATTEMPTS.lock().unwrap()[attempts..], expected);
+            if disabled {
+               let start = WRITES.lock().unwrap().len();
+               let attempts = ATTEMPTS.lock().unwrap().len();
+               drop(suppress_for(client, true).unwrap());
+               assert_eq!(&WRITES.lock().unwrap()[start..], [(client, false), (client, false)]);
+               assert_eq!(&ATTEMPTS.lock().unwrap()[attempts..], [(client, false), (client, false)]);
+               set_switch_unless_suppressed(client, GAME_ACTIVITY, true).unwrap();
+            }
+            assert!(!ACTIVITY.lock().unwrap().contains_key(&client));
          }
          done_tx.send(()).unwrap();
       });

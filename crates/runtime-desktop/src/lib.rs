@@ -116,6 +116,7 @@ mod unread_badge;
 mod user_link;
 mod user_panel;
 mod user_settings;
+mod activity_update;
 #[cfg(windows)]
 #[path = "../../inject/src/channel.rs"]
 mod channel;
@@ -924,17 +925,22 @@ impl Platform for Desktop {
       user_settings::set_switch(user_settings::GAME_ACTIVITY, shown)
    }
 
-   fn suppress_game_activity(&self, restore_shown: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
-      user_settings::suppress(restore_shown)
+   fn suppress_game_activity_for<'a>(
+      &self,
+      expected: u64,
+      acquire: &dyn Fn() -> Result<phoenix_runtime::wasm::ActivityWrite<'a>, String>,
+   ) -> Result<std::sync::Arc<dyn phoenix_runtime::ActivityProtection>, String> {
+      user_settings::suppress(expected, acquire)
    }
 
    fn start_game_session<'a>(
       &self,
       application: u64,
       user: u64,
+      protection: Option<std::sync::Arc<dyn phoenix_runtime::ActivityProtection>>,
       acquire: &dyn Fn() -> Result<phoenix_runtime::wasm::ActivityWrite<'a>, String>,
    ) -> Result<Box<dyn Send + Sync>, String> {
-      game_session::start(application, user, acquire)
+      game_session::start(application, user, protection.as_ref(), acquire)
    }
 
    fn set_account_switch(&self, key: &str, on: bool) -> Result<(), DiscordError> {

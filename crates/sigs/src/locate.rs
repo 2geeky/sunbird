@@ -1486,6 +1486,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "atomic activity update",
+      families: DESKTOP,
+      run:      |ix| settings::activity::locate(ix).map(|update| format!("{update:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "animation frame",
       families: DESKTOP,
       run:      |ix| modal::animation_frame(ix).map(|func| format!("{func:#x}")),

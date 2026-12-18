@@ -363,6 +363,10 @@ pub static VOICE_CONTROLS: Locator<locate::voice_controls::VoiceControls> =
    Locator::new("voice_controls::voice_controls", |ix| {
       locate::voice_controls::voice_controls(ix)
    });
+pub static ACTIVITY_UPDATE: Locator<locate::settings::activity::Update> =
+   Locator::new("settings::activity::locate", |ix| {
+      locate::settings::activity::locate(ix)
+   });
 pub static USER_SETTINGS_SET: Locator<usize> =
    Locator::new("settings::user_settings_set", |ix| {
       phoenix_sigs::locate::settings::user_settings_set(ix)

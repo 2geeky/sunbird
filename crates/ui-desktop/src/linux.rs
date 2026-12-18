@@ -328,19 +328,13 @@ impl DesktopHost for Host {
                message: format!("aplay: {err}"),
             }
          })?;
-      let write_error = child.stdin.take().and_then(|mut input| input.write_all(&wave).err());
-      if write_error.is_some() {
-         let _ = child.kill();
-      }
-      let wait_result = child.wait();
-      if let Some(error) = write_error {
-         return Err(Error::Platform { message: format!("aplay input: {error}") });
-      }
-      match wait_result {
-         Ok(status) if status.success() => Ok(()),
-         Ok(status) => Err(Error::Platform { message: format!("aplay exited with {status}") }),
-         Err(error) => Err(Error::Platform { message: format!("aplay wait: {error}") }),
-      }
+      crate::sound_process::play(&mut child, &wave, std::time::Duration::from_secs(3)).map_err(
+         |error| {
+            Error::Platform {
+               message: format!("aplay: {error}"),
+            }
+         },
+      )
    }
 
    fn pointer() -> Option<Pointer> {

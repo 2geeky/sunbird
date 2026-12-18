@@ -142,7 +142,7 @@ use crate::{
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 pub struct ActivitySuppression {
-   _held: Box<dyn Send + Sync>,
+   held: Arc<dyn crate::ActivityProtection>,
 }
 
 pub struct GameSession {
@@ -1366,10 +1366,14 @@ impl discord::HostInterceptor for Guest {
 }
 
 impl discord_write::Host for Guest {
-   fn suppress_game_activity(&mut self, restore_shown: bool) -> Result<Resource<ActivitySuppression>, String> {
-      let held = crate::platform().ok_or("runtime not started")?
-         .suppress_game_activity(restore_shown).map_err(|err| err.to_string())?;
-      self.table.push(ActivitySuppression { _held: held }).map_err(|err| err.to_string())
+   fn suppress_game_activity(
+      &mut self,
+      _restore_shown: bool,
+   ) -> Result<Resource<ActivitySuppression>, String> {
+      Err(
+         "legacy activity suppression cannot verify the source account and current setting"
+            .to_owned(),
+      )
    }
 
    fn intercept_requests(
@@ -1474,25 +1478,123 @@ impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
    }
 }
 
+async fn start_game_session<T: Send>(
+   accessor: &Accessor<T, HasSelf<Guest>>,
+   application: u64,
+   protection: Option<Arc<dyn crate::ActivityProtection>>,
+) -> Result<Resource<GameSession>, String> {
+   let user = protection
+      .as_ref()
+      .map_or_else(crate::account::current_user, |held| Some(held.account()))
+      .ok_or("no confirmed account")?;
+   let session = accessor.with(|mut access| access.get().session.clone());
+   let instance = session.clone();
+   let returning = protection.clone();
+   let held = off_thread(&owner(accessor), move || {
+      let plugin = session
+         .upgrade()
+         .and_then(|owner| owner.plugin.upgrade())
+         .ok_or("plugin session ended")?;
+      let checked = protection.clone();
+      let acquire = || {
+         if crate::account::current_user() != Some(user)
+            || checked.as_ref().is_some_and(|held| !held.current())
+         {
+            return Err("account or protected client changed before local activity".to_owned());
+         }
+         plugin.activity_write(&session)
+      };
+      crate::platform()
+         .ok_or("runtime not started")?
+         .start_game_session(application, user, protection, &acquire)
+   })
+   .await
+   .ok_or("no thread")??;
+   accessor.with(|mut access| {
+      let guest = access.get();
+      let plugin = instance
+         .upgrade()
+         .and_then(|owner| owner.plugin.upgrade())
+         .ok_or("plugin session ended")?;
+      let _write = plugin.activity_write(&instance)?;
+      if crate::account::current_user() != Some(user)
+         || returning.as_ref().is_some_and(|held| !held.current())
+      {
+         return Err("account or protected client changed during local activity".to_owned());
+      }
+      guest
+         .table
+         .push(GameSession { _held: held })
+         .map_err(|err| err.to_string())
+   })
+}
+
 impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
-   async fn start_game_session(accessor: &Accessor<T, Self>, application: u64) -> Result<Resource<GameSession>, String> {
-      let user = crate::account::current_user().ok_or("no confirmed account")?;
+   async fn suppress_game_activity_for(
+      accessor: &Accessor<T, Self>,
+      expected_account: u64,
+   ) -> Result<Resource<ActivitySuppression>, String> {
+      if crate::account::current_user() != Some(expected_account) {
+         return Err("suppression requires the confirmed front account".to_owned());
+      }
       let session = accessor.with(|mut access| access.get().session.clone());
+      let instance = session.clone();
       let held = off_thread(&owner(accessor), move || {
          let plugin = session
             .upgrade()
             .and_then(|owner| owner.plugin.upgrade())
             .ok_or("plugin session ended")?;
          let acquire = || {
-            if crate::account::current_user() != Some(user) {
-               return Err("account changed before local activity".to_owned());
+            if crate::account::current_user() != Some(expected_account) {
+               return Err("account changed before suppression".to_owned());
             }
             plugin.activity_write(&session)
          };
-         crate::platform().ok_or("runtime not started")?.start_game_session(application, user, &acquire)
-      }).await.ok_or("no thread")??;
-      if crate::account::current_user() != Some(user) { return Err("account changed during local activity".to_owned()); }
-      accessor.with(|mut access| access.get().table.push(GameSession { _held: held })).map_err(|err| err.to_string())
+         crate::platform()
+            .ok_or("runtime not started")?
+            .suppress_game_activity_for(expected_account, &acquire)
+      })
+      .await
+      .ok_or("no thread")??;
+      accessor.with(|mut access| {
+         let guest = access.get();
+         let plugin = instance
+            .upgrade()
+            .and_then(|owner| owner.plugin.upgrade())
+            .ok_or("plugin session ended")?;
+         let _write = plugin.activity_write(&instance)?;
+         if held.account() != expected_account || !held.current() {
+            return Err("account or native client changed during suppression".to_owned());
+         }
+         guest
+            .table
+            .push(ActivitySuppression { held })
+            .map_err(|err| err.to_string())
+      })
+   }
+
+   async fn start_game_session(
+      accessor: &Accessor<T, Self>,
+      application: u64,
+   ) -> Result<Resource<GameSession>, String> {
+      start_game_session(accessor, application, None).await
+   }
+
+   async fn start_game_session_protected(
+      accessor: &Accessor<T, Self>,
+      application: u64,
+      protection: Resource<ActivitySuppression>,
+   ) -> Result<Resource<GameSession>, String> {
+      let held = accessor
+         .with(|mut access| {
+            access
+               .get()
+               .table
+               .get(&protection)
+               .map(|value| Arc::clone(&value.held))
+         })
+         .map_err(|err| err.to_string())?;
+      start_game_session(accessor, application, Some(held)).await
    }
 
    async fn send(
@@ -3398,3 +3500,7 @@ mod tests {
       );
    }
 }
+
+#[cfg(test)]
+#[path = "activity_tests.rs"]
+mod activity_tests;

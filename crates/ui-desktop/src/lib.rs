@@ -13,6 +13,7 @@
 #[cfg(windows)] pub use webview::alt_gr_down;
 #[cfg(windows)] mod windows;
 mod sound;
+#[cfg(any(target_os = "linux", all(test, unix)))] mod sound_process;
 
 use std::{
    path::PathBuf,

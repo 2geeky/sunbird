@@ -331,7 +331,7 @@ enum Lifecycle {
    Failed(String),
 }
 
-/// Holds the requesting instance's lifecycle lock for one nonblocking IPC write.
+/// Holds the requesting instance's lifecycle lock for a synchronous native mutation or IPC write.
 pub struct ActivityWrite<'a> {
    _state: MutexGuard<'a, Lifecycle>,
 }

@@ -9,7 +9,9 @@ Quest enrollment, progress reporting, and reward claims remain plugin responsibi
 | Interface | Addition | Grant | Platforms |
 | --- | --- | --- | --- |
 | `sunbird:plugin/discord-write` | `start-game-session(application: snowflake)` | `discord_write` | Desktop. |
-| `sunbird:plugin/discord-write` | `suppress-game-activity(restore-shown: bool)` | `discord_write` | Desktop. |
+| `sunbird:plugin/discord-write` | `suppress-game-activity-for(expected-account)` | `discord_write` | Calibrated arm64 desktop builds. |
+| `sunbird:plugin/discord-write` | `suppress-game-activity(restore-shown: bool)` | `discord_write` | Legacy ABI, returns an error. |
+| `sunbird:plugin/discord-write` | `start-game-session-protected(application, protection)` | `discord_write` | Desktop, requires a valid suppression resource. |
 | `sunbird:plugin/ui` | `play-sound(cue: sound)` | Base UI interface. | Desktop. |
 | Plugin manifest | Optional `source` URL. | No additional grant. | Source action appears on the desktop plugin page. |
 
@@ -50,25 +52,34 @@ The WIT contract is:
 
 ```wit
 resource activity-suppression;
-suppress-game-activity: func(restore-shown: bool) -> result<activity-suppression, string>;
+suppress-game-activity-for: async func(expected-account: snowflake) -> result<activity-suppression, string>;
 ```
 
-Acquire this resource before creating presence that should stay hidden through host-mediated setting changes. The caller supplies the game-visibility value read before the first acquisition. The host does not read that cached value for the caller. A plugin that reads `UserSettings` through the gateway store also needs the `gateway` grant.
+The legacy import keeps its original synchronous ABI and resource type. It now returns a descriptive error before any platform access or setting write, for both Boolean values. A Boolean cannot identify its source account. Even an account-owned cached value does not prove the current native setting.
 
-The host resolves the confirmed account to its retained native client. It changes `status.show_current_game` through Discord's own settings setter. It does not construct a raw settings-proto PATCH.
+Existing components can still link. Their hidden mode is unavailable through this import. A plugin that requires hiding must stop presence creation when acquisition fails. This is degraded compatibility.
 
-Suppression ownership is shared per native client:
+The additive asynchronous operation checks the expected account against the confirmed front account. It pins a retained native client. It reads the current native visibility and hides it in the same native store update callback. It uses no SQLite snapshot or guest-provided value. Account, client and plugin instance are checked before the callback and before resource insertion. Cancellation or a stale result releases the resource through normal cleanup.
 
-1. The first holder hides activity and records the supplied restoration value, unless a successful host disable for that client requires `false`.
-2. Later holders share the suppression. Their values do not replace the first value.
-3. Host calls to `set-game-activity(true)` or `set-account-switch("status.show_current_game", true)` are refused while suppression is held for that client. Other settings and clients are unaffected.
-4. Releasing an intermediate holder keeps suppression active.
-5. A successful host call to disable game activity for that client, before or during suppression, keeps the restoration value at `false` across later cycles. Only a successful explicit host enable clears this protection when no holder remains.
-6. Releasing the last holder restores the saved value, including `false`, in the original client. Restoring `false` retains disable protection for later cycles, even if no explicit host disable preceded acquisition.
+The native bridge reuses the setter's snapshot adapter and mutation callback. The locator derives their addresses and field offsets from the running build. It validates the callback ABI and refuses unknown layouts. The current calibration supports arm64. Other architectures and unrecognized builds return a recoverable error before setting mutation. A missing status or unset visibility uses the native default, shown. Invalid tags return an error.
 
-Restoration targets that same client after an account switch. A manual setting change made directly in Discord can make activity visible while suppression is held. The host cannot detect or prevent those changes. They do not replace the saved restoration value. A whole-process crash can interrupt cleanup. A missing or rejected settings setter returns an error on acquisition. A failed restoration is logged and conservatively retains disable protection. No retry enables activity.
+Host setting writes and suppression cycles use the existing activity mutex. Fresh reads and hiding use the same native store guard, so no snapshot crosses an unlocked interval. Shared holders keep the first value. No lifecycle lock is held while waiting for the native store guard or an asynchronous result.
 
-Callers must supply the actual previous value. A successful host disable overrides a stale `true`, but the host never promotes the first holder's supplied `false` to `true`. Protection lasts for the same retained native client in this process, with at most one entry per protected client. A direct Discord UI enable after a host disable is invisible to this mechanism. Later suppression can therefore leave sharing off until an explicit host enable succeeds. The host cannot certify arbitrary plugin input, external edits or state from a new process. Do not promise crash-safe restoration or treat resource release as an undo of every manual change made while it was held.
+The native holder implementation keeps its existing client-scoped sharing, successful host disable protection, expired Weak transfer and stale destructor checks. Successful explicit enables clear idle disable protection. Failed writes preserve it. Native restoration remains pinned to the original retained client.
+
+### Protected session ownership
+
+```wit
+start-game-session-protected: async func(application: snowflake, protection: borrow<activity-suppression>) -> result<game-session, string>;
+```
+
+This additive operation binds publication to the suppression's account and retained client. It also checks the requesting plugin instance. It retains its own suppression reference before native work starts. Pending work and live sessions keep that reference until clear has been attempted and the connection has closed. Wasm resource destruction order cannot release the associated protection early.
+
+Cancellation, a trap, unload, rejected publication, timeout and failed resource insertion follow the same ownership rule. The lifecycle lock covers only the synchronous native mutation or IPC publication authorization and its nonblocking write. It never covers an acknowledgement wait.
+
+To stop hiding, close the protected session first. Then release the suppression resource. Start an ordinary session if presence should continue without hiding. Dropping only the suppression handle keeps protection while associated sessions or pending operations still exist.
+
+Use `suppress_game_activity_for(expected_account).await?`, then `start_game_session_protected(application, &protection).await?`. If hiding is required, an acquisition error must stop presence creation. Ordinary unprotected session creation remains available for an explicit hide-off choice.
 
 ## Completion sounds
 
@@ -87,7 +98,7 @@ Desktop JavaScript exposes the same cues through `phoenix.ui.playSound("complete
 | --- | --- | --- |
 | macOS | `NSSound` plays copied WAV data on the main thread. | The worker checks the delegate result. It logs failed playback or a missing callback after three seconds. |
 | Windows | Synchronous `PlaySoundW` on the playback worker with the generated in-memory WAV. | Backend failures are logged. |
-| Linux | `aplay --quiet -` fed through stdin by the playback worker. | Backend failures are logged. The worker waits for the child even if writing fails. `aplay` must be installed. |
+| Linux | `aplay --quiet -` fed through stdin by the playback worker. | Backend failures are logged. Input writing and process completion share a three-second deadline. On failure the worker closes input, terminates the child and reaps it before the next cue. `aplay` must be installed. |
 
 Playback is asynchronous. A successful call means the host queued the request. It does not prove that the user heard it. Plugins should provide a setting for optional cues and retain a useful visual completion state.
 
@@ -112,7 +123,9 @@ Focused tests cover:
 - Preserving successful host disables before and during suppression across repeated cycles, concurrent holders and both release orders.
 - Keeping clients isolated, handling failed setting writes without losing protection, and clearing protection only after a successful explicit enable.
 - Inheriting an expired holder's restoration value and ignoring its stale destructor.
-- WAV structure, lengths, amplitude bounds, and native macOS sound-data initialization.
+- Retaining protected pending publication through acknowledgement, timeout, rejection and revocation, with clear and connection close before restoration.
+- Wasm resource-table destruction in both insertion orders and with reused slots, plus failed table insertion.
+- WAV structure, lengths, amplitude bounds, native macOS sound-data initialization and process recovery after pipe backpressure or a hung player.
 - Optional source metadata in Wasm components and JavaScript headers.
 
 These tests use local fixtures. They do not establish live compatibility with every Discord build or operating system. Live IPC ownership checks, native settings calls, visible source actions, and audible playback need client-level evidence. Report the client, OS, build, and any missing evidence in the contribution.
@@ -123,3 +136,5 @@ These tests use local fixtures. They do not establish live compatibility with ev
 - [NSSound data initialization](https://developer.apple.com/documentation/appkit/nssound/init(data:)).
 - [PlaySound](https://learn.microsoft.com/en-us/previous-versions/dd743680(v=vs.85)).
 - [aplay](https://manpages.debian.org/bookworm/alsa-utils/aplay.1.en.html).
+- [Child process lifetime and reaping](https://doc.rust-lang.org/std/process/struct.Child.html).
+- [Nonblocking descriptor configuration](https://docs.rs/libc/latest/libc/fn.fcntl.html).
