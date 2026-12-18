@@ -120,7 +120,10 @@ interface discord-write {
    /// Hides activity from host setting writes until the last holder releases it.
    /// Direct Discord setting changes can override this. Plugin unload releases its holders.
    /// `restore-shown` is the account's value read before acquiring the first holder.
-   /// A successful host disable while held keeps activity off after release.
+   /// A successful host disable before or during suppression overrides a supplied true.
+   /// This protection lasts for the retained client in this process until an explicit host
+   /// enable succeeds. Restoring false or a failed restoration also retains protection.
+   /// A first holder's supplied false stays false. Direct UI enables do not clear protection.
    /// Restoration targets that same client, even after an account switch.
    suppress-game-activity: func(restore-shown: bool) -> result<activity-suppression, string>;
    resource activity-suppression;

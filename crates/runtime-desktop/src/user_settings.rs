@@ -73,22 +73,22 @@ fn set_switch_unless_suppressed(client: usize, key: &str, on: bool) -> Result<()
    if key != GAME_ACTIVITY {
       return set_switch_for(client, key, on);
    }
-   let mut held = SUPPRESSED.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some((_, restore)) = held.get_mut(&client) {
-      if on {
-         return Err(DiscordError::SettingRefused {
-            setting: key.to_owned(),
-         });
-      }
-      set_switch_for(client, key, false)?;
-      // An explicit successful disable must survive the final release.
-      *restore = false;
-      return Ok(());
+   let mut activity = ACTIVITY.lock().unwrap_or_else(PoisonError::into_inner);
+   if on && matches!(activity.get(&client), Some(Activity::Held { .. })) {
+      return Err(DiscordError::SettingRefused {
+         setting: key.to_owned(),
+      });
    }
-   // Do not allow a new suppression between the check and the write.
-   let result = set_switch_for(client, key, on);
-   drop(held);
-   result
+   set_switch_for(client, key, on)?;
+   if let Some(Activity::Held { restore, .. }) = activity.get_mut(&client) {
+      *restore = false;
+   } else if on {
+      activity.remove(&client);
+   } else {
+      activity.insert(client, Activity::Disabled);
+   }
+   drop(activity);
+   Ok(())
 }
 
 fn set_switch_for(client: usize, key: &str, on: bool) -> Result<(), DiscordError> {
@@ -130,27 +130,39 @@ struct Suppression {
 
 impl Drop for Suppression {
    fn drop(&mut self) {
-      let mut held = SUPPRESSED.lock().unwrap_or_else(PoisonError::into_inner);
-      if !held
-         .get(&self.client)
-         .is_some_and(|(value, _)| std::ptr::eq(value.as_ptr(), self))
-      {
-         return;
-      }
-      let Some((_, restore)) = held.remove(&self.client) else {
+      let mut activity = ACTIVITY.lock().unwrap_or_else(PoisonError::into_inner);
+      let Some(Activity::Held { holder, restore }) = activity.get(&self.client) else {
          return;
       };
-      if let Err(err) = set_switch_for(self.client, GAME_ACTIVITY, restore) {
+      if !std::ptr::eq(holder.as_ptr(), self) {
+         return;
+      }
+      let restore = *restore;
+      let result = set_switch_for(self.client, GAME_ACTIVITY, restore);
+      if restore && result.is_ok() {
+         activity.remove(&self.client);
+      } else {
+         // A failed restore leaves the last successful hide in effect.
+         activity.insert(self.client, Activity::Disabled);
+      }
+      drop(activity);
+      if let Err(err) = result {
          log::error!("restore game activity: {err}");
       }
-      // A new holder must not hide activity before the previous restore
-      // finishes.
-      drop(held);
    }
 }
 
-type Suppressions = HashMap<usize, (Weak<Suppression>, bool)>;
-static SUPPRESSED: LazyLock<Mutex<Suppressions>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+enum Activity {
+   Disabled,
+   Held {
+      holder:  Weak<Suppression>,
+      restore: bool,
+   },
+}
+
+// clients::keep retains client identities for this process's lifetime.
+static ACTIVITY: LazyLock<Mutex<HashMap<usize, Activity>>> =
+   LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn suppress(restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
    let user = phoenix_runtime::account::current_user().ok_or(DiscordError::NoSession)?;
@@ -159,15 +171,25 @@ pub fn suppress(restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
 }
 
 fn suppress_for(client: usize, restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
-   let mut held = SUPPRESSED.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(value) = held.get(&client).and_then(|(value, _)| value.upgrade()) {
-      return Ok(Box::new(value));
-   }
-   let restore = held.get(&client).map_or(restore, |(_, restore)| *restore);
+   let mut activity = ACTIVITY.lock().unwrap_or_else(PoisonError::into_inner);
+   let restore = match activity.get(&client) {
+      Some(Activity::Held { holder, restore }) => {
+         if let Some(value) = holder.upgrade() {
+            return Ok(Box::new(value));
+         }
+         // The last holder's destructor may still be waiting for this lock.
+         *restore
+      },
+      Some(Activity::Disabled) => false,
+      None => restore,
+   };
    set_switch_for(client, GAME_ACTIVITY, false)?;
    let value = Arc::new(Suppression { client });
-   held.insert(client, (Arc::downgrade(&value), restore));
-   drop(held);
+   activity.insert(client, Activity::Held {
+      holder: Arc::downgrade(&value),
+      restore,
+   });
+   drop(activity);
    Ok(Box::new(value))
 }
 
@@ -176,6 +198,8 @@ mod tests {
    use super::*;
 
    static WRITES: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+   static ATTEMPTS: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+   static FAIL_NEXT: Mutex<Option<(usize, bool)>> = Mutex::new(None);
 
    unsafe extern "C" fn record(
       out: *mut u8,
@@ -186,11 +210,19 @@ mod tests {
    ) -> *mut u8 {
       // SAFETY: set_switch_for supplies live, aligned arguments for this ABI.
       unsafe {
-         WRITES
-            .lock()
-            .unwrap()
-            .push((*client.cast::<usize>(), (*value).value != 0));
-         out.cast::<u32>().write_unaligned(u32::MAX);
+         let write = (*client.cast::<usize>(), (*value).value != 0);
+         ATTEMPTS.lock().unwrap().push(write);
+         let mut failure = FAIL_NEXT.lock().unwrap();
+         let failed = *failure == Some(write);
+         if failed {
+            *failure = None;
+         }
+         drop(failure);
+         if !failed {
+            WRITES.lock().unwrap().push(write);
+         }
+         out.cast::<u32>()
+            .write_unaligned(if failed { 0 } else { u32::MAX });
       }
       out
    }
@@ -198,7 +230,28 @@ mod tests {
    #[test]
    fn restores_only_the_last_holder_and_original_account() {
       SETTER.set(record as *const () as usize).unwrap();
-      WRITES.lock().unwrap().clear();
+      assert!(ACTIVITY.lock().unwrap().is_empty());
+      assert!(WRITES.lock().unwrap().is_empty());
+      restores_original_client();
+      preserves_idle_disables();
+      shares_concurrent_holders();
+      inherits_retiring_holder();
+      retains_protection_after_failures();
+      {
+         let activity = ACTIVITY.lock().unwrap();
+         assert_eq!(activity.len(), 8);
+         for client in [11, 22, 33, 55, 56, 77, 88, 99] {
+            assert!(matches!(activity.get(&client), Some(Activity::Disabled)));
+         }
+         drop(activity);
+      }
+      for client in [11, 22, 33, 55, 56, 77, 88, 99] {
+         set_switch_unless_suppressed(client, GAME_ACTIVITY, true).unwrap();
+      }
+      assert!(ACTIVITY.lock().unwrap().is_empty());
+   }
+
+   fn restores_original_client() {
       let first = suppress_for(11, true).unwrap();
       let second = suppress_for(11, false).unwrap();
       let other = suppress_for(22, false).unwrap();
@@ -243,6 +296,182 @@ mod tests {
       assert!(set_switch_unless_suppressed(44, "other", false).is_ok());
       drop(original);
       assert_eq!(WRITES.lock().unwrap().last(), Some(&(44, true)));
-      assert!(SUPPRESSED.lock().unwrap().is_empty());
+      {
+         let activity = ACTIVITY.lock().unwrap();
+         assert_eq!(activity.len(), 3);
+         for client in [11, 22, 33] {
+            assert!(matches!(activity.get(&client), Some(Activity::Disabled)));
+         }
+         drop(activity);
+      }
+   }
+
+   fn preserves_idle_disables() {
+      assert!(!ACTIVITY.lock().unwrap().contains_key(&55));
+      assert!(!ACTIVITY.lock().unwrap().contains_key(&56));
+      let start = WRITES.lock().unwrap().len();
+      set_switch_unless_suppressed(55, GAME_ACTIVITY, false).unwrap();
+      drop(suppress_for(55, true).unwrap());
+      assert_eq!(&WRITES.lock().unwrap()[start..], [
+         (55, false),
+         (55, false),
+         (55, false)
+      ]);
+      drop(suppress_for(55, true).unwrap());
+      assert_eq!(&WRITES.lock().unwrap()[start..], [
+         (55, false),
+         (55, false),
+         (55, false),
+         (55, false),
+         (55, false)
+      ]);
+      set_switch_unless_suppressed(55, GAME_ACTIVITY, true).unwrap();
+      drop(suppress_for(55, true).unwrap());
+      assert_eq!(WRITES.lock().unwrap().last(), Some(&(55, true)));
+      drop(suppress_for(55, false).unwrap());
+      assert_eq!(WRITES.lock().unwrap().last(), Some(&(55, false)));
+      let start = WRITES.lock().unwrap().len();
+      drop(suppress_for(56, false).unwrap());
+      drop(suppress_for(56, true).unwrap());
+      assert_eq!(&WRITES.lock().unwrap()[start..], [
+         (56, false),
+         (56, false),
+         (56, false),
+         (56, false)
+      ]);
+   }
+
+   fn shares_concurrent_holders() {
+      let (done_tx, done_rx) = std::sync::mpsc::channel();
+      let worker = std::thread::spawn(move || {
+         for reverse in [false, true] {
+            assert!(!ACTIVITY.lock().unwrap().contains_key(&66));
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let first = suppress_for(66, true).unwrap();
+            let thread = std::thread::spawn(move || {
+               let second = suppress_for(66, false).unwrap();
+               ready_tx.send(()).unwrap();
+               release_rx.recv().unwrap();
+               drop(second);
+            });
+            ready_rx.recv().unwrap();
+            let start = WRITES.lock().unwrap().len();
+            assert!(set_switch_unless_suppressed(66, GAME_ACTIVITY, true).is_err());
+            if reverse {
+               release_tx.send(()).unwrap();
+               thread.join().unwrap();
+               assert_eq!(WRITES.lock().unwrap().len(), start);
+               drop(first);
+            } else {
+               drop(first);
+               assert_eq!(WRITES.lock().unwrap().len(), start);
+               release_tx.send(()).unwrap();
+               thread.join().unwrap();
+            }
+            assert_eq!(&WRITES.lock().unwrap()[start..], [(66, true)]);
+         }
+         done_tx.send(()).unwrap();
+      });
+      // Keep a deadlocked acquisition or destructor from hanging the test
+      // runner.
+      done_rx
+         .recv_timeout(std::time::Duration::from_secs(5))
+         .unwrap();
+      worker.join().unwrap();
+   }
+
+   fn inherits_retiring_holder() {
+      assert!(!ACTIVITY.lock().unwrap().contains_key(&77));
+      // Model an expired Weak while the old destructor has not taken the lock.
+      for restore in [false, true] {
+         let mut replacement = None;
+         let old = Arc::new_cyclic(|holder| {
+            ACTIVITY.lock().unwrap().insert(77, Activity::Held {
+               holder: holder.clone(),
+               restore,
+            });
+            let attempts = ATTEMPTS.lock().unwrap().len();
+            assert!(set_switch_unless_suppressed(77, GAME_ACTIVITY, true).is_err());
+            assert_eq!(ATTEMPTS.lock().unwrap().len(), attempts);
+            *FAIL_NEXT.lock().unwrap() = Some((77, false));
+            assert!(suppress_for(77, !restore).is_err());
+            assert!(matches!(ACTIVITY.lock().unwrap().get(&77),
+               Some(Activity::Held { holder, restore: saved })
+                  if holder.upgrade().is_none() && *saved == restore));
+            replacement = Some(suppress_for(77, !restore).unwrap());
+            Suppression { client: 77 }
+         });
+         let start = WRITES.lock().unwrap().len();
+         drop(old);
+         assert_eq!(WRITES.lock().unwrap().len(), start);
+         assert!(set_switch_unless_suppressed(77, GAME_ACTIVITY, true).is_err());
+         drop(replacement.take());
+         assert_eq!(&WRITES.lock().unwrap()[start..], [(77, restore)]);
+      }
+
+      set_switch_unless_suppressed(77, GAME_ACTIVITY, false).unwrap();
+   }
+
+   fn retains_protection_after_failures() {
+      assert!(!ACTIVITY.lock().unwrap().contains_key(&88));
+      assert!(!ACTIVITY.lock().unwrap().contains_key(&99));
+      let fail = |client, on| {
+         *FAIL_NEXT.lock().unwrap() = Some((client, on));
+         (ATTEMPTS.lock().unwrap().len(), WRITES.lock().unwrap().len())
+      };
+      let failed = |(attempts, writes)| {
+         assert_eq!(ATTEMPTS.lock().unwrap().len(), attempts + 1);
+         assert_eq!(WRITES.lock().unwrap().len(), writes);
+         assert!(FAIL_NEXT.lock().unwrap().is_none());
+      };
+      let before = fail(88, false);
+      assert!(set_switch_unless_suppressed(88, GAME_ACTIVITY, false).is_err());
+      failed(before);
+      assert!(!ACTIVITY.lock().unwrap().contains_key(&88));
+      drop(suppress_for(88, true).unwrap());
+      assert_eq!(WRITES.lock().unwrap().last(), Some(&(88, true)));
+
+      set_switch_unless_suppressed(88, GAME_ACTIVITY, false).unwrap();
+      let before = fail(88, true);
+      assert!(set_switch_unless_suppressed(88, GAME_ACTIVITY, true).is_err());
+      failed(before);
+      drop(suppress_for(88, true).unwrap());
+      assert_eq!(WRITES.lock().unwrap().last(), Some(&(88, false)));
+
+      let held = suppress_for(99, true).unwrap();
+      let before = fail(99, false);
+      assert!(set_switch_unless_suppressed(99, GAME_ACTIVITY, false).is_err());
+      failed(before);
+      drop(held);
+      assert_eq!(WRITES.lock().unwrap().last(), Some(&(99, true)));
+      drop(suppress_for(99, true).unwrap());
+      assert_eq!(WRITES.lock().unwrap().last(), Some(&(99, true)));
+
+      for protected in [false, true] {
+         if protected {
+            set_switch_unless_suppressed(99, GAME_ACTIVITY, false).unwrap();
+         }
+         let before = fail(99, false);
+         assert!(suppress_for(99, true).is_err());
+         failed(before);
+         assert_eq!(ACTIVITY.lock().unwrap().contains_key(&99), protected);
+         drop(suppress_for(99, true).unwrap());
+         assert_eq!(WRITES.lock().unwrap().last(), Some(&(99, !protected)));
+      }
+
+      for restore in [false, true] {
+         set_switch_unless_suppressed(99, GAME_ACTIVITY, true).unwrap();
+         let held = suppress_for(99, restore).unwrap();
+         let before = fail(99, restore);
+         drop(held);
+         failed(before);
+         assert!(matches!(
+            ACTIVITY.lock().unwrap().get(&99),
+            Some(Activity::Disabled)
+         ));
+         drop(suppress_for(99, true).unwrap());
+         assert_eq!(WRITES.lock().unwrap().last(), Some(&(99, false)));
+      }
    }
 }

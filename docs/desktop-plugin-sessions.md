@@ -59,16 +59,16 @@ The host resolves the confirmed account to its retained native client. It change
 
 Suppression ownership is shared per native client:
 
-1. The first holder hides activity and records the supplied restoration value.
+1. The first holder hides activity and records the supplied restoration value, unless a successful host disable for that client requires `false`.
 2. Later holders share the suppression. Their values do not replace the first value.
 3. Host calls to `set-game-activity(true)` or `set-account-switch("status.show_current_game", true)` are refused while suppression is held for that client. Other settings and clients are unaffected.
 4. Releasing an intermediate holder keeps suppression active.
-5. A successful host call to disable game activity for that client changes the saved value to `false`.
-6. Releasing the last holder restores the saved value, including `false`, in the original client.
+5. A successful host call to disable game activity for that client, before or during suppression, keeps the restoration value at `false` across later cycles. Only a successful explicit host enable clears this protection when no holder remains.
+6. Releasing the last holder restores the saved value, including `false`, in the original client. Restoring `false` retains disable protection for later cycles, even if no explicit host disable preceded acquisition.
 
-Restoration targets that same client after an account switch. A manual setting change made directly in Discord can make activity visible while suppression is held. The host cannot detect or prevent those changes. They do not replace the saved restoration value. A whole-process crash can interrupt cleanup. A missing or rejected settings setter returns an error on acquisition. A failed restoration is logged.
+Restoration targets that same client after an account switch. A manual setting change made directly in Discord can make activity visible while suppression is held. The host cannot detect or prevent those changes. They do not replace the saved restoration value. A whole-process crash can interrupt cleanup. A missing or rejected settings setter returns an error on acquisition. A failed restoration is logged and conservatively retains disable protection. No retry enables activity.
 
-Callers must supply the actual previous value. The host cannot detect a stale value supplied by a plugin. Do not promise crash-safe restoration or treat resource release as an undo of every manual change made while it was held.
+Callers must supply the actual previous value. A successful host disable overrides a stale `true`, but the host never promotes the first holder's supplied `false` to `true`. Protection lasts for the same retained native client in this process, with at most one entry per protected client. A direct Discord UI enable after a host disable is invisible to this mechanism. Later suppression can therefore leave sharing off until an explicit host enable succeeds. The host cannot certify arbitrary plugin input, external edits or state from a new process. Do not promise crash-safe restoration or treat resource release as an undo of every manual change made while it was held.
 
 ## Completion sounds
 
@@ -109,6 +109,9 @@ Focused tests cover:
 - Rejecting oversized frames before reading their body.
 - Echoing binary ping payloads before reading the next response.
 - Keeping suppression active until the last holder releases it, with restoration in the original client.
+- Preserving successful host disables before and during suppression across repeated cycles, concurrent holders and both release orders.
+- Keeping clients isolated, handling failed setting writes without losing protection, and clearing protection only after a successful explicit enable.
+- Inheriting an expired holder's restoration value and ignoring its stale destructor.
 - WAV structure, lengths, amplitude bounds, and native macOS sound-data initialization.
 - Optional source metadata in Wasm components and JavaScript headers.
 
