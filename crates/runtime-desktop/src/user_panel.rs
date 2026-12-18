@@ -1,15 +1,14 @@
-//! Panels plugins add to the user area above the account row
+//! Panels plugins add to the user area next to the account controls
 //! (`phoenix.ui.addUserPanel`, and `ui.add-user-panel` for wasm plugins): an
 //! image beside a title over a subtitle, a progress bar and a row of buttons.
 //!
 //! The detour on the user panel render only marks the thread while the render
 //! runs. The render names its panel stack `user-panels` through `Div::id` (from
 //! 2.0.101321 the div around it, `user-panels-host`), and
-//! the composer's `Div::id` detour hands that div to [`join`], which puts a
-//! spacer per panel first in it. The account area's background is a later
-//! child that paints over the whole stack, so the panels themselves go in at
-//! the render's last call, which wraps the finished stack: [`wrap_detour`]
-//! appends them there, laid over their spacers.
+//! the composer's `Div::id` detour hands that div to [`join`]. The last call
+//! of the render wraps the finished stack. [`wrap_detour`] appends the cards
+//! there so Discord's background cannot paint over them. Only the floating
+//! host needs spacers. The native stack sizes its children in normal flow.
 
 use std::{
    cell::{
@@ -42,6 +41,7 @@ use crate::{
       RawDiv,
       RcFnVtbl,
       W_FULL,
+      fraction,
       gpui_px,
       gpui_rems,
       h_row,
@@ -53,6 +53,7 @@ use crate::{
       style_div,
       svg_any,
       text_block,
+      text_line,
       v_stack,
    },
    js,
@@ -115,7 +116,7 @@ static WRAP_RETURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 thread_local! {
    /// Whether this thread is inside the user panel render.
    static IN_PANEL: Cell<bool> = const { Cell::new(false) };
-   /// The panels [`join`] made room for in this render, which [`wrap_detour`]
+   /// The panels [`join`] built in this render, which [`wrap_detour`]
    /// appends once Discord's children are in.
    static CARDS: RefCell<Vec<RawDiv>> = const { RefCell::new(Vec::new()) };
 }
@@ -138,7 +139,7 @@ const TEXT_PX: f32 = 38.0;
 /// What each line after the first adds to the title and to the subtitle (a
 /// plugin breaks long text with `\n`, which GPUI's text layout honors).
 const TITLE_LINE_PX: f32 = 20.0;
-const SUBTITLE_LINE_PX: f32 = 18.0;
+const SUBTITLE_LINE_PX: f32 = 16.0;
 const GAP_PX: f32 = 6.0;
 const PROGRESS_PX: f32 = 24.0;
 const BAR_PX: f32 = 4.0;
@@ -152,8 +153,13 @@ const IMAGE_RADIUS_PX: f32 = 4.0;
 const CARD_GAP_PX: f32 = 8.0;
 const CARD_RADIUS_PX: f32 = 8.0;
 
-/// How tall `panel` draws.
-fn height(panel: &Panel) -> f32 {
+/// Only the floating host needs a fixed overlay and matching spacer.
+/// In the native stack, Discord's quest popout expands upward from the
+/// account row. Keep the cards below it and let GPUI measure their text.
+fn overlay_height(panel: &Panel, anchor: Anchor) -> Option<f32> {
+   if anchor == Anchor::Stack {
+      return None;
+   }
    let extra =
       |text: &str| f32::from(u16::try_from(text.matches('\n').count()).unwrap_or(u16::MAX));
    let mut px = extra(&panel.subtitle).mul_add(
@@ -166,7 +172,7 @@ fn height(panel: &Panel) -> f32 {
    if !panel.buttons.is_empty() {
       px += GAP_PX + BUTTONS_PX;
    }
-   px
+   Some(px)
 }
 
 /// Hooks the user panel render from [`crate::prepare`], after the composer
@@ -257,7 +263,8 @@ unsafe extern "C" fn detour(
    });
    IN_PANEL.set(outer);
    if !CARDS.replace(cards).is_empty() {
-      // A `Div` has no drop of its own here, so cards the wrap call never took leak.
+      // A `Div` has no drop of its own here, so cards the wrap call never took
+      // leak.
       log::warn!("user panel: the render returned before its wrap call");
    }
    out
@@ -349,26 +356,27 @@ pub fn remove(ids: &[u64]) {
    }
 }
 
-/// Makes room for the plugin panels at the top of the panel stack `stack`
-/// holds, a spacer per panel, and builds the panels to lay over them, which
-/// [`wrap_detour`] appends once Discord's children are in.
+/// Builds the cards that [`wrap_detour`] appends after Discord's children.
 pub fn join(stack: *mut RawDiv) {
    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
       let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
+      let Some(&anchor) = ANCHOR.get() else { return };
       let mut top = 0.0;
       let mut room = Vec::new();
       let mut cards = Vec::new();
       for panel in panels.iter() {
-         let px = height(panel);
-         if let Some(card) = card(panel, top, px) {
-            let px = if floating() { px + CARD_GAP_PX } else { px };
-            room.push(px);
+         let height = overlay_height(panel, anchor);
+         if let Some(card) = card(panel, top, height) {
+            if let Some(px) = height {
+               room.push(px + CARD_GAP_PX);
+               top += px + CARD_GAP_PX;
+            }
             cards.push(card);
-            top += px;
          }
       }
       drop(panels);
-      if cards.is_empty() {
+      CARDS.with_borrow_mut(|held| held.extend(cards));
+      if room.is_empty() {
          return;
       }
       // SAFETY: `stack` holds the div `Div::id` just returned, and gets back
@@ -381,7 +389,6 @@ pub fn join(stack: *mut RawDiv) {
       }
       // SAFETY: as above.
       unsafe { ptr::write(stack, div) };
-      CARDS.with_borrow_mut(|held| held.extend(cards));
    }));
 }
 
@@ -395,7 +402,11 @@ pub fn clear_under(id: &[u8], div: *mut RawDiv) {
    }
    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
       let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
-      let room: f32 = panels.iter().map(|panel| height(panel) + CARD_GAP_PX).sum();
+      let room: f32 = panels
+         .iter()
+         .filter_map(|panel| overlay_height(panel, Anchor::Host))
+         .map(|px| px + CARD_GAP_PX)
+         .sum();
       drop(panels);
       if room > 0.0 {
          // SAFETY: `div` holds the div `Div::id` just returned.
@@ -422,11 +433,8 @@ fn spacer(px: f32) -> Option<RawDiv> {
    Some(spacer)
 }
 
-/// Panel `index`: its title over its subtitle, then its buttons spread across
-/// the width. Over the floating user area it is a card of its own, and
-/// otherwise a row set off from what follows by a line in the theme's border
-/// color, showing the account area's background.
-fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
+/// A floating card over its spacer or a regular row after the native controls.
+fn card(panel: &Panel, top: f32, height: Option<f32>) -> Option<RawDiv> {
    let palette = mana_theme::sunbird_palette();
    let line = mana_theme::color_to_hsla(palette.border, None);
    let icon = mana_theme::color_to_hsla(palette.icon, None);
@@ -434,23 +442,27 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
    let muted = mana_theme::color_to_hsla(palette.text_muted, None);
    let mut card = v_stack(GAP_PX)?;
    style_div(&mut card, |s| {
-      s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[0], gpui_px(top));
-      s.length(s.at.inset[1], gpui_px(0.0));
-      s.length(s.at.inset[3], gpui_px(0.0));
-      s.length(s.at.size[1], gpui_px(px));
       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
       s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
       s.lengths(&s.at.padding, gpui_px(8.0));
-      if floating() {
+      if height.is_some() || panel.subtitle.contains('\n') {
          s.solid_background(mana_theme::color_to_hsla(
             mana_theme::gradient_tinted(palette.bg_surface),
             None,
          ));
+      }
+      if let Some(px) = height {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.length(s.at.inset[0], gpui_px(top));
+         s.length(s.at.inset[1], gpui_px(0.0));
+         s.length(s.at.inset[3], gpui_px(0.0));
+         s.length(s.at.size[1], gpui_px(px));
          s.lengths(&s.at.corner_radii, gpui_px(CARD_RADIUS_PX));
          s.lengths(&s.at.border_widths, gpui_px(1.0));
       } else {
-         s.length(s.at.border_widths[2], gpui_px(1.0));
+         s.length(s.at.size[0], W_FULL);
+         s.float(s.at.flex_shrink, 0.0);
+         s.length(s.at.border_widths[0], gpui_px(1.0));
       }
       s.hsla(s.at.border_color, line);
    });
@@ -475,9 +487,76 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
    Some(card)
 }
 
+/// The marker has zero net width, so it only wraps when the label overflows.
+/// Raise it one line. The viewport clips it above a fitting label and shows
+/// it at the right edge of an overflowing one. Keep one accessible label.
+fn subtitle_row(text: &str, color: [f32; 4], surface: [f32; 4]) -> Option<RawDiv> {
+   const FLEX_WRAP: u8 = 1;
+   const JUSTIFY_END: u8 = 1;
+   let mut row = h_row(0.0, false)?;
+   style_div(&mut row, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.length(s.at.size[1], gpui_px(SUBTITLE_LINE_PX));
+      s.set(s.at.flex_wrap, FLEX_WRAP);
+      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+   });
+   let mut label = text_line(text, color, SUBTITLE_LINE_PX - 4.0, None)?;
+   style_div(&mut label, |s| {
+      s.length(s.at.size[1], gpui_px(SUBTITLE_LINE_PX));
+      s.float(s.at.flex_shrink, 0.0);
+   });
+   let mut marker = h_row(0.0, false)?;
+   style_div(&mut marker, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.length(s.at.size[1], gpui_px(SUBTITLE_LINE_PX));
+      s.length(s.at.margin[1], fraction(-1.0));
+      s.length(s.at.inset[0], gpui_px(-SUBTITLE_LINE_PX));
+      s.set(s.at.justify_content, JUSTIFY_END);
+      s.float(s.at.flex_shrink, 0.0);
+   });
+   let mut dots = h_row(2.0, false)?;
+   style_div(&mut dots, |s| {
+      s.solid_background(surface);
+      s.length(s.at.size[1], gpui_px(SUBTITLE_LINE_PX));
+      s.length(s.at.padding[3], gpui_px(3.0));
+      s.length(s.at.padding[0], gpui_px(6.0));
+   });
+   for _ in 0..3 {
+      let mut dot = raw_div()?;
+      style_div(&mut dot, |s| {
+         s.lengths(&s.at.size, gpui_px(2.0));
+         s.lengths(&s.at.corner_radii, gpui_px(1.0));
+         s.solid_background(color);
+      });
+      dots = push_div(dots, dot);
+   }
+   Some(push_div(push_div(row, label), push_div(marker, dots)))
+}
+
+fn panel_text(panel: &Panel) -> Option<RawDiv> {
+   if !panel.subtitle.contains('\n') {
+      return text_block(&panel.title, &panel.subtitle);
+   }
+   let palette = mana_theme::sunbird_palette();
+   let color = mana_theme::color_to_hsla(palette.text, None);
+   let surface =
+      mana_theme::color_to_hsla(mana_theme::gradient_tinted(palette.bg_surface), Some(1.0));
+   let mut block = v_stack(0.0)?;
+   style_div(&mut block, |s| {
+      s.length(s.at.min_size[0], gpui_px(0.0));
+      s.length(s.at.size[0], W_FULL);
+   });
+   block = push_div(block, text_line(&panel.title, color, 13.0, Some(600.0))?);
+   for line in panel.subtitle.split('\n') {
+      block = push_div(block, subtitle_row(line, color, surface)?);
+   }
+   Some(block)
+}
+
 /// The panel's title over its subtitle, after its image when it has one.
 fn heading(panel: &Panel) -> Option<RawDiv> {
-   let text = text_block(&panel.title, &panel.subtitle)?;
+   let text = panel_text(panel)?;
    let Some(url) = &panel.image else {
       return Some(text);
    };
@@ -624,4 +703,38 @@ fn press(id: u64) {
       tx
    });
    let _ = worker.send(id);
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn only_floating_cards_reserve_an_overlay() {
+      let mut panel = Panel {
+         id:       1,
+         image:    None,
+         title:    "Status".to_owned(),
+         subtitle: "One".to_owned(),
+         progress: None,
+         buttons:  Vec::new(),
+      };
+      assert_eq!(overlay_height(&panel, Anchor::Stack), None);
+      assert_eq!(
+         overlay_height(&panel, Anchor::Host),
+         Some(FRAME_PX + TEXT_PX)
+      );
+      panel.subtitle.push_str("\nTwo\nThree");
+      panel.buttons.push(Button {
+         id:     2,
+         label:  "Stop".to_owned(),
+         icon:   None,
+         active: false,
+      });
+      assert_eq!(overlay_height(&panel, Anchor::Stack), None);
+      assert_eq!(
+         overlay_height(&panel, Anchor::Host),
+         Some(2.0_f32.mul_add(SUBTITLE_LINE_PX, FRAME_PX + TEXT_PX) + GAP_PX + BUTTONS_PX)
+      );
+   }
 }
