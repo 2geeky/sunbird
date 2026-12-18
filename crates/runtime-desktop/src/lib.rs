@@ -924,7 +924,10 @@ impl Platform for Desktop {
       user_settings::set_switch(user_settings::GAME_ACTIVITY, shown)
    }
 
-   fn suppress_game_activity(&self, restore_shown: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
+   fn suppress_game_activity(
+      &self,
+      restore_shown: bool,
+   ) -> Result<std::sync::Arc<dyn phoenix_runtime::ActivityProtection>, DiscordError> {
       user_settings::suppress(restore_shown)
    }
 
@@ -932,9 +935,10 @@ impl Platform for Desktop {
       &self,
       application: u64,
       user: u64,
+      protection: Option<std::sync::Arc<dyn phoenix_runtime::ActivityProtection>>,
       acquire: &dyn Fn() -> Result<phoenix_runtime::wasm::ActivityWrite<'a>, String>,
    ) -> Result<Box<dyn Send + Sync>, String> {
-      game_session::start(application, user, acquire)
+      game_session::start(application, user, protection.as_ref(), acquire)
    }
 
    fn set_account_switch(&self, key: &str, on: bool) -> Result<(), DiscordError> {

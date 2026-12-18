@@ -1018,6 +1018,14 @@ pub enum CommandOutcome {
    Send(String),
 }
 
+/// A retained native client's suppression, shared with explicitly protected IPC
+/// work.
+pub trait ActivityProtection: Send + Sync {
+   fn account(&self) -> u64;
+   /// Confirms the same front account and retained native client without writing.
+   fn current(&self) -> bool;
+}
+
 pub trait Platform: Sync {
    /// Sends `request` through the platform's own HTTP stack.
    fn send(&self, request: &Request) -> Result<Response, FetchError>;
@@ -1050,7 +1058,10 @@ pub trait Platform: Sync {
       Err(DiscordError::NotOnThisPlatform)
    }
 
-   fn suppress_game_activity(&self, _restore_shown: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
+   fn suppress_game_activity(
+      &self,
+      _restore_shown: bool,
+   ) -> Result<Arc<dyn ActivityProtection>, DiscordError> {
       Err(DiscordError::NotOnThisPlatform)
    }
 
@@ -1058,6 +1069,7 @@ pub trait Platform: Sync {
       &self,
       _application: u64,
       _user: u64,
+      _protection: Option<Arc<dyn ActivityProtection>>,
       _acquire: &dyn Fn() -> Result<crate::wasm::ActivityWrite<'a>, String>,
    ) -> Result<Box<dyn Send + Sync>, String> {
       Err("local game sessions are unavailable on this platform".to_owned())

@@ -73,6 +73,7 @@ pub mod update;
 pub mod wasm;
 
 pub use platform::{
+   ActivityProtection,
    Align,
    BannerPicture,
    ButtonSpec,

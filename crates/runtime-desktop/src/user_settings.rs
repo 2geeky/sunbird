@@ -16,7 +16,11 @@ use std::{
    },
 };
 
-use phoenix_runtime::discord::DiscordError;
+use phoenix_runtime::{
+   ActivityProtection,
+   account::FrontAccount,
+   discord::DiscordError,
+};
 
 /// `status.show_current_game`'s dotted key in Discord's settings handler.
 pub const GAME_ACTIVITY: &str = "status.show_current_game";
@@ -164,10 +168,37 @@ enum Activity {
 static ACTIVITY: LazyLock<Mutex<HashMap<usize, Activity>>> =
    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub fn suppress(restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
-   let user = phoenix_runtime::account::current_user().ok_or(DiscordError::NoSession)?;
+struct Protection {
+   user:   u64,
+   client: usize,
+   _held:  Box<dyn Send + Sync>,
+}
+
+impl ActivityProtection for Protection {
+   fn account(&self) -> u64 {
+      self.user
+   }
+
+   fn current(&self) -> bool {
+      phoenix_runtime::platform().is_some_and(|platform| {
+         platform.front_account() == FrontAccount::User(self.user)
+      }) && crate::clients::for_user(self.user) == Some(self.client)
+   }
+}
+
+pub fn suppress(restore: bool) -> Result<Arc<dyn ActivityProtection>, DiscordError> {
+   let Some(FrontAccount::User(user)) =
+      phoenix_runtime::platform().map(phoenix_runtime::Platform::front_account)
+   else {
+      return Err(DiscordError::NoSession);
+   };
    let client = crate::clients::for_user(user).ok_or(DiscordError::NoSession)?;
-   suppress_for(client, restore)
+   let held = suppress_for(client, restore)?;
+   Ok(Arc::new(Protection {
+      user,
+      client,
+      _held: held,
+   }))
 }
 
 fn suppress_for(client: usize, restore: bool) -> Result<Box<dyn Send + Sync>, DiscordError> {
@@ -344,32 +375,53 @@ mod tests {
    fn shares_concurrent_holders() {
       let (done_tx, done_rx) = std::sync::mpsc::channel();
       let worker = std::thread::spawn(move || {
-         for reverse in [false, true] {
-            assert!(!ACTIVITY.lock().unwrap().contains_key(&66));
+         for (case, (reverse, disabled)) in [(false, false), (true, false), (false, true), (true, true)].into_iter().enumerate() {
+            let client = 660 + case;
+            assert!(!ACTIVITY.lock().unwrap().contains_key(&client));
+            let start = WRITES.lock().unwrap().len();
+            let attempts = ATTEMPTS.lock().unwrap().len();
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let first = suppress_for(66, true).unwrap();
+            let first = suppress_for(client, true).unwrap();
             let thread = std::thread::spawn(move || {
-               let second = suppress_for(66, false).unwrap();
+               let second = suppress_for(client, false).unwrap();
                ready_tx.send(()).unwrap();
-               release_rx.recv().unwrap();
+               release_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
                drop(second);
             });
-            ready_rx.recv().unwrap();
-            let start = WRITES.lock().unwrap().len();
-            assert!(set_switch_unless_suppressed(66, GAME_ACTIVITY, true).is_err());
+            ready_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            if disabled {
+               set_switch_unless_suppressed(client, GAME_ACTIVITY, false).unwrap();
+            }
+            assert!(set_switch_unless_suppressed(client, GAME_ACTIVITY, true).is_err());
+            let writes = WRITES.lock().unwrap().len();
             if reverse {
                release_tx.send(()).unwrap();
                thread.join().unwrap();
-               assert_eq!(WRITES.lock().unwrap().len(), start);
+               assert_eq!(WRITES.lock().unwrap().len(), writes);
                drop(first);
             } else {
                drop(first);
-               assert_eq!(WRITES.lock().unwrap().len(), start);
+               assert_eq!(WRITES.lock().unwrap().len(), writes);
                release_tx.send(()).unwrap();
                thread.join().unwrap();
             }
-            assert_eq!(&WRITES.lock().unwrap()[start..], [(66, true)]);
+            let mut expected = vec![(client, false)];
+            if disabled {
+               expected.push((client, false));
+            }
+            expected.push((client, !disabled));
+            assert_eq!(&WRITES.lock().unwrap()[start..], expected);
+            assert_eq!(&ATTEMPTS.lock().unwrap()[attempts..], expected);
+            if disabled {
+               let start = WRITES.lock().unwrap().len();
+               let attempts = ATTEMPTS.lock().unwrap().len();
+               drop(suppress_for(client, true).unwrap());
+               assert_eq!(&WRITES.lock().unwrap()[start..], [(client, false), (client, false)]);
+               assert_eq!(&ATTEMPTS.lock().unwrap()[attempts..], [(client, false), (client, false)]);
+               set_switch_unless_suppressed(client, GAME_ACTIVITY, true).unwrap();
+            }
+            assert!(!ACTIVITY.lock().unwrap().contains_key(&client));
          }
          done_tx.send(()).unwrap();
       });
