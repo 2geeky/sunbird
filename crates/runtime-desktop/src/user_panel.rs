@@ -164,7 +164,8 @@ fn overlay_height(panel: &Panel, anchor: Anchor) -> Option<f32> {
       |text: &str| f32::from(u16::try_from(text.matches('\n').count()).unwrap_or(u16::MAX));
    let mut px = extra(&panel.subtitle).mul_add(
       SUBTITLE_LINE_PX,
-      extra(&panel.title).mul_add(TITLE_LINE_PX, FRAME_PX + TEXT_PX),
+      extra(&panel.title).mul_add(TITLE_LINE_PX, FRAME_PX + TEXT_PX
+         - if panel.subtitle.is_empty() { SUBTITLE_LINE_PX } else { 0.0 }),
    );
    if panel.progress.is_some() {
       px += GAP_PX + PROGRESS_PX;
@@ -535,7 +536,7 @@ fn subtitle_row(text: &str, color: [f32; 4], surface: [f32; 4]) -> Option<RawDiv
 }
 
 fn panel_text(panel: &Panel) -> Option<RawDiv> {
-   if !panel.subtitle.contains('\n') {
+   if !panel.subtitle.is_empty() && !panel.subtitle.contains('\n') {
       return text_block(&panel.title, &panel.subtitle);
    }
    let palette = mana_theme::sunbird_palette();
@@ -548,8 +549,10 @@ fn panel_text(panel: &Panel) -> Option<RawDiv> {
       s.length(s.at.size[0], W_FULL);
    });
    block = push_div(block, text_line(&panel.title, color, 13.0, Some(600.0))?);
-   for line in panel.subtitle.split('\n') {
-      block = push_div(block, subtitle_row(line, color, surface)?);
+   if !panel.subtitle.is_empty() {
+      for line in panel.subtitle.split('\n') {
+         block = push_div(block, subtitle_row(line, color, surface)?);
+      }
    }
    Some(block)
 }
@@ -724,7 +727,9 @@ mod tests {
          overlay_height(&panel, Anchor::Host),
          Some(FRAME_PX + TEXT_PX)
       );
-      panel.subtitle.push_str("\nTwo\nThree");
+      panel.subtitle.clear();
+      assert_eq!(overlay_height(&panel, Anchor::Host), Some(FRAME_PX + TEXT_PX - SUBTITLE_LINE_PX));
+      panel.subtitle.push_str("One\nTwo\nThree");
       panel.buttons.push(Button {
          id:     2,
          label:  "Stop".to_owned(),
